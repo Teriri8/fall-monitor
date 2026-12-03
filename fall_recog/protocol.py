@@ -20,6 +20,42 @@ EVENT_KEYS: tuple[str, ...] = (
 
 VALID_STATES: tuple[str, ...] = ("normal", "suspect", "alarm")
 
+PROFILE_PRESETS: dict[str, tuple[float, float]] = {
+    "standard": (3.0, 8.0),
+    "demo": (1.0, 3.0),
+}
+
+
+def resolve_profile_thresholds(
+    profile: str,
+    suspect_sec: float | None = None,
+    alarm_sec: float | None = None,
+    *,
+    current_suspect: float = 3.0,
+    current_alarm: float = 8.0,
+) -> tuple[str, float, float]:
+    """Resolve timing preset ('standard'/'demo'/'custom') into (profile, suspect_sec, alarm_sec)."""
+    mode = str(profile or "standard").strip().lower()
+    if mode in PROFILE_PRESETS:
+        s_sec, a_sec = PROFILE_PRESETS[mode]
+        resolved_mode = mode
+    else:
+        s_sec, a_sec = float(current_suspect), float(current_alarm)
+        resolved_mode = "custom"
+
+    if suspect_sec is not None:
+        s_sec = max(0.3, float(suspect_sec))
+        if mode not in PROFILE_PRESETS or abs(s_sec - PROFILE_PRESETS[mode][0]) > 1e-6:
+            resolved_mode = "custom"
+    if alarm_sec is not None:
+        a_sec = max(s_sec + 0.5, float(alarm_sec))
+        if mode not in PROFILE_PRESETS or abs(a_sec - PROFILE_PRESETS[mode][1]) > 1e-6:
+            resolved_mode = "custom"
+    else:
+        a_sec = max(s_sec + 0.5, a_sec)
+
+    return resolved_mode, round(s_sec, 3), round(a_sec, 3)
+
 
 class MonotonicClock:
     """Thread-safe PC monotonic clock starting at 0 ms on creation."""

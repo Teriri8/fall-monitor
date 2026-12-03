@@ -1,8 +1,9 @@
-"""UDP receiver for WS63 radar frames, reusing fall_recog.FallDetector."""
+"""UDP receiver for WS63 radar frames, with multi-line support, profile sync & diagnostics."""
 
 from __future__ import annotations
 
 import argparse
+import collections
 import socket
 import threading
 import time
@@ -39,9 +40,13 @@ class UdpRadarSource:
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
         self._rx_count = 0
+        self._parse_errors = 0
         self._last_sample: RadarSample | None = None
         self._last_event: dict[str, Any] | None = None
         self._last_rx_s: float | None = None
+        self._last_sender: str | None = None
+        self._rx_timestamps: collections.deque[float] = collections.deque(maxlen=120)
+        self._telemetry_series: collections.deque[dict[str, Any]] = collections.deque(maxlen=120)
 
     @property
     def rx_count(self) -> int:
@@ -58,12 +63,51 @@ class UdpRadarSource:
         with self._lock:
             return self._last_rx_s
 
-    def process_payload(self, raw_payload: bytes | str, t_ms: int | None = None) -> dict[str, Any] | None:
-        """Parse a raw payload and advance the radar detector state machine."""
+    def _split_datagram_lines(self, raw_payload: bytes | str) -> list[str]:
+        if isinstance(raw_payload, bytes):
+            text = raw_payload.decode("utf-8", errors="replace").strip()
+        else:
+            text = str(raw_payload).strip()
+        if not text:
+            return []
+        if "\n" not in text:
+            return [text]
+        # Pretty-printed single JSON object across multiple lines
+        if text.startswith("{") and text.endswith("}") and text.count("\n") > 0:
+            if parse_radar_payload(text) is not None:
+                return [text]
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    def process_datagram(
+        self,
+        raw_payload: bytes | str,
+        t_ms: int | None = None,
+        sender: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Parse one UDP datagram (supporting multi-line batches) and emit events in order."""
+        lines = self._split_datagram_lines(raw_payload)
+        if not lines:
+            return []
+        emitted: list[dict[str, Any]] = []
+        for idx, line in enumerate(lines):
+            line_t_ms = None if t_ms is None else int(t_ms) + idx
+            ev = self._process_single_line(line, t_ms=line_t_ms, sender=sender)
+            if ev is not None:
+                emitted.append(ev)
+        return emitted
+
+    def _process_single_line(
+        self,
+        text: str,
+        t_ms: int | None = None,
+        sender: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             next_id = self._rx_count + 1
-        sample = parse_radar_payload(raw_payload, fallback_frame_id=next_id)
+        sample = parse_radar_payload(text, fallback_frame_id=next_id)
         if sample is None:
+            with self._lock:
+                self._parse_errors += 1
             return None
 
         now_s = self.clock.now_s()
@@ -74,6 +118,22 @@ class UdpRadarSource:
             self._last_sample = sample
             self._last_event = event
             self._last_rx_s = now_s
+            if sender:
+                self._last_sender = sender
+            self._rx_timestamps.append(now_s)
+            while self._rx_timestamps and (now_s - self._rx_timestamps[0]) > 10.0:
+                self._rx_timestamps.popleft()
+            self._telemetry_series.append(
+                {
+                    "t_ms": event_t_ms,
+                    "rng": round(sample.rng, 3),
+                    "vel": round(sample.vel, 3),
+                    "snr": round(sample.snr, 2),
+                    "gear": sample.gear,
+                    "human": sample.human,
+                    "state": event["state"],
+                }
+            )
 
         if self.recorder is not None and self.recorder.is_recording():
             self.recorder.write_radar(
@@ -90,6 +150,72 @@ class UdpRadarSource:
         if self.on_event is not None:
             self.on_event(event)
         return event
+
+    def process_payload(
+        self,
+        raw_payload: bytes | str,
+        t_ms: int | None = None,
+        sender: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Parse a raw payload (single or multi-line) and return the latest ws63-1 event."""
+        events = self.process_datagram(raw_payload, t_ms=t_ms, sender=sender)
+        return events[-1] if events else None
+
+    def set_profile(
+        self,
+        profile: str,
+        suspect_sec: float | None = None,
+        alarm_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize radar suspect/alarm thresholds with standard/demo/custom profile."""
+        with self._lock:
+            return self.detector.set_profile(
+                profile,
+                suspect_sec=suspect_sec,
+                alarm_sec=alarm_sec,
+            )
+
+    def get_profile(self) -> dict[str, Any]:
+        with self._lock:
+            return self.detector.get_profile()
+
+    def get_diagnostics(self, now_s: float | None = None) -> dict[str, Any]:
+        """Return live WS63 link diagnostics (packet Hz, SNR, sender IP, age) for UI."""
+        cur_s = self.clock.now_s() if now_s is None else float(now_s)
+        with self._lock:
+            recent = [t for t in self._rx_timestamps if (cur_s - t) <= 5.0]
+            if len(recent) >= 2:
+                span = max(0.5, recent[-1] - recent[0])
+                pkt_hz = round((len(recent) - 1) / span, 2)
+            elif len(recent) == 1:
+                pkt_hz = 0.2
+            else:
+                pkt_hz = 0.0
+
+            age_s = None if self._last_rx_s is None else round(max(0.0, cur_s - self._last_rx_s), 2)
+            sample = self._last_sample
+            min_snr = self.detector.cfg.min_snr
+            last_snr = None if sample is None else round(sample.snr, 1)
+            snr_low = bool(last_snr is not None and 0.0 < last_snr < min_snr)
+            return {
+                "rx_count": self._rx_count,
+                "parse_errors": self._parse_errors,
+                "packet_hz": pkt_hz,
+                "age_s": age_s,
+                "last_sender": self._last_sender,
+                "last_snr": last_snr,
+                "last_gear": None if sample is None else sample.gear,
+                "last_rng": None if sample is None else round(sample.rng, 2),
+                "last_vel": None if sample is None else round(sample.vel, 2),
+                "snr_low_warning": snr_low,
+                "min_snr": min_snr,
+                "profile": self.detector.get_profile(),
+                "listen": f"{self.host}:{self.port}",
+            }
+
+    def get_telemetry_series(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._telemetry_series)[-limit:]
 
     def reset(self) -> None:
         with self._lock:
@@ -112,13 +238,14 @@ class UdpRadarSource:
         assert self._sock is not None
         while not self._stop_event.is_set():
             try:
-                data, _addr = self._sock.recvfrom(4096)
+                data, addr = self._sock.recvfrom(8192)
             except socket.timeout:
                 continue
             except OSError:
                 break
             try:
-                self.process_payload(data)
+                sender = f"{addr[0]}:{addr[1]}" if addr else None
+                self.process_datagram(data, sender=sender)
             except Exception as exc:
                 print(f"[UDP] parse/update error: {exc}")
 
@@ -146,6 +273,7 @@ def _main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--simulate-fall", action="store_true", help="Send synthetic fall sequence to target host:port")
+    parser.add_argument("--simulate-alarm", action="store_true", help="Send full 9.6s fall sequence reaching alarm")
     parser.add_argument("--simulate-normal", action="store_true", help="Send synthetic normal frame to target host:port")
     parser.add_argument("--target", default="127.0.0.1")
     args = parser.parse_args()
@@ -156,14 +284,22 @@ def _main() -> None:
         print(f"Sent normal UDP frame to {args.target}:{args.port}: {msg}")
         return
 
-    if args.simulate_fall:
+    if args.simulate_fall or args.simulate_alarm:
         steps = [
             (0.0, "[RADAR_SAMPLE] gear=1 rng=2.20 vel=0.05 snr=18.0 hm=1"),
             (0.6, "[RADAR_SAMPLE] gear=2 rng=1.65 vel=-1.35 snr=21.5 hm=1"),
             (1.2, "[RADAR_SAMPLE] gear=2 rng=1.60 vel=0.05 snr=17.0 hm=1"),
             (2.5, "[RADAR_SAMPLE] gear=2 rng=1.58 vel=0.02 snr=16.5 hm=1"),
-            (4.2, "[RADAR_SAMPLE] gear=2 rng=1.59 vel=0.01 snr=16.2 hm=1"),
+            (4.5, "[RADAR_SAMPLE] gear=2 rng=1.59 vel=0.01 snr=16.2 hm=1"),
         ]
+        if args.simulate_alarm:
+            steps.extend(
+                [
+                    (6.5, "[RADAR_SAMPLE] gear=2 rng=1.58 vel=0.02 snr=16.4 hm=1"),
+                    (8.5, "[RADAR_SAMPLE] gear=2 rng=1.59 vel=0.01 snr=16.3 hm=1"),
+                    (9.6, "[RADAR_SAMPLE] gear=2 rng=1.58 vel=0.01 snr=16.5 hm=1"),
+                ]
+            )
         prev = 0.0
         for t_s, msg in steps:
             if t_s > prev:

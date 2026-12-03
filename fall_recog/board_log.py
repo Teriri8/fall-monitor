@@ -86,6 +86,10 @@ def parse_radar_payload(
 
         recognized = {"gear", "rng", "vel", "snr", "hm", "human", "lb", "hb"}
         if not any(k in data for k in recognized):
+            raw_nested = data.get("raw")
+            if isinstance(raw_nested, str) and raw_nested.strip():
+                nested_fid = _to_int(data.get("frame_id", data.get("fid")), fallback_frame_id)
+                return parse_radar_payload(raw_nested, fallback_frame_id=nested_fid)
             return None
 
         frame_id = _to_int(data.get("frame_id", data.get("fid")), fallback_frame_id)

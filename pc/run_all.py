@@ -1,4 +1,4 @@
-"""One-click launcher for Fall Detection System v2 (Camera + WS63 UDP + Fusion + Web)."""
+"""One-click launcher for Fall Detection System v2.2 (Camera + WS63 UDP + Fusion + Alerts)."""
 
 from __future__ import annotations
 
@@ -10,38 +10,45 @@ from datetime import datetime
 
 import uvicorn
 
-from fall_recog.protocol import MonotonicClock
+from fall_recog.protocol import MonotonicClock, resolve_profile_thresholds
+from fall_recog.rules import RadarFallConfig
+from pc.alerts import AlertDispatcher
 from pc.camera_source import (
     DEFAULT_USB_CAMERA_INDEX,
-    PROFILE_PRESETS,
     CameraFallConfig,
     CameraSource,
     list_cameras,
 )
-from pc.fusion import FusionArbiter
+from pc.config import load_config_dict, populate_dataclass
+from pc.fusion import FusionArbiter, FusionConfig
 from pc.recorder import SessionRecorder
 from pc.server import EventStore, create_app, get_lan_urls
 from pc.udp_source import UdpRadarSource
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Fall Detection v2 Unified Runner")
+    parser = argparse.ArgumentParser(description="Fall Detection v2.2 Unified Runner")
+    parser.add_argument("--config", default=None, help="Path to JSON configuration file (default: config.json)")
     parser.add_argument(
         "--source",
-        default=str(DEFAULT_USB_CAMERA_INDEX),
-        help="Camera source: USB index (default 1 = HD video), rtsp://..., http://..., or video path",
+        default=None,
+        help=f"Camera source: USB index (default {DEFAULT_USB_CAMERA_INDEX}), rtsp://..., http://..., or video path",
     )
-    parser.add_argument("--weights", default="models/yolov8n-pose.pt", help="YOLOv8 pose weights path")
+    parser.add_argument("--weights", default=None, help="YOLOv8 pose weights path")
     parser.add_argument("--device", default=None, help="Inference device: cuda:0 or cpu (auto if omitted)")
     parser.add_argument(
         "--profile",
         choices=("standard", "demo"),
-        default="standard",
+        default=None,
         help="Detection timing preset: standard (3s/8s) or demo (1s/3s)",
     )
     parser.add_argument("--host", default="0.0.0.0", help="Web server bind host")
     parser.add_argument("--port", type=int, default=8000, help="Web server port")
-    parser.add_argument("--udp-port", type=int, default=9001, help="WS63 UDP listen port")
+    parser.add_argument("--udp-host", default=None, help="WS63 UDP bind host (default from config: 0.0.0.0)")
+    parser.add_argument("--udp-port", type=int, default=None, help="WS63 UDP listen port (default 9001)")
+    parser.add_argument("--privacy", action="store_true", help="Enable privacy-preserving skeleton mode")
+    parser.add_argument("--voice", action="store_true", help="Enable local Windows voice alarm announcements")
+    parser.add_argument("--webhook", default=None, help="Webhook URL for alarm notifications")
     parser.add_argument("--no-camera", action="store_true", help="Disable camera capture (API/UDP test mode)")
     parser.add_argument("--no-udp", action="store_true", help="Disable UDP radar listener")
     parser.add_argument("--show-cv", action="store_true", help="Also open local OpenCV preview window")
@@ -65,18 +72,49 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{c['index']}] {c['name']} ({c['width']}x{c['height']}, readable={c['readable']})")
         return 0
 
+    cfg_dict = load_config_dict(args.config)
+    cam_section = cfg_dict.get("camera", {})
+    radar_section = cfg_dict.get("radar", {})
+    fusion_section = cfg_dict.get("fusion", {})
+    alerts_section = cfg_dict.get("alerts", {})
+
+    chosen_profile = args.profile or str(cfg_dict.get("profile", "standard"))
+    mode, suspect_sec, alarm_sec = resolve_profile_thresholds(chosen_profile)
+
+    source = args.source if args.source is not None else str(cam_section.get("source", DEFAULT_USB_CAMERA_INDEX))
+    weights = args.weights if args.weights is not None else str(cam_section.get("weights", "models/yolov8n-pose.pt"))
+    device = args.device if args.device is not None else cam_section.get("device")
+    udp_host = args.udp_host if args.udp_host is not None else str(radar_section.get("udp_host", "0.0.0.0"))
+    udp_port = args.udp_port if args.udp_port is not None else int(radar_section.get("udp_port", 9001))
+
     run_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
     os.makedirs("logs", exist_ok=True)
     event_log_path = os.path.join("logs", f"events_{run_tag}.jsonl")
     fusion_log_path = os.path.join("logs", f"fusion_{run_tag}.jsonl")
 
     clock = MonotonicClock()
-    fusion = FusionArbiter(log_path=fusion_log_path)
+    fusion_cfg = populate_dataclass(FusionConfig, fusion_section)
+    fusion = FusionArbiter(config=fusion_cfg, log_path=fusion_log_path)
     recorder = SessionRecorder(base_dir="datasets/recorded")
+    alert_dispatcher = AlertDispatcher(
+        webhook_url=args.webhook if args.webhook is not None else str(alerts_section.get("webhook_url", "")),
+        webhook_cooldown_s=float(alerts_section.get("webhook_cooldown_s", 15.0)),
+        voice_enabled=bool(args.voice or alerts_section.get("voice_enabled", False)),
+        voice_cooldown_s=float(alerts_section.get("voice_cooldown_s", 12.0)),
+    )
 
-    suspect_sec, alarm_sec = PROFILE_PRESETS[args.profile]
-    cam_cfg = CameraFallConfig(
-        profile=args.profile,
+    cam_cfg = populate_dataclass(
+        CameraFallConfig,
+        cam_section,
+        profile=mode,
+        suspect_sec=suspect_sec,
+        alarm_sec=alarm_sec,
+        privacy_mode=True if args.privacy else None,
+    )
+    radar_cfg = populate_dataclass(
+        RadarFallConfig,
+        radar_section,
+        profile=mode,
         suspect_sec=suspect_sec,
         alarm_sec=alarm_sec,
     )
@@ -85,9 +123,12 @@ def main(argv: list[str] | None = None) -> int:
         clock=clock,
         fusion=fusion,
         recorder=recorder,
+        alert_dispatcher=alert_dispatcher,
         strict_9_keys=not args.no_strict_9_keys,
         log_path=event_log_path,
         port=args.port,
+        suppress_idle_disk_log=bool(alerts_section.get("suppress_idle_disk_log", True)),
+        idle_log_interval_s=float(alerts_section.get("idle_log_interval_s", 5.0)),
     )
 
     camera_source: CameraSource | None = None
@@ -101,9 +142,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_camera:
         camera_source = CameraSource(
-            source=args.source,
-            weights=args.weights,
-            device=args.device,
+            source=source,
+            weights=weights,
+            device=device,
+            conf=float(cam_section.get("conf", 0.35)),
+            imgsz=int(cam_section.get("imgsz", 640)),
+            use_half=bool(cam_section.get("use_half", True)),
+            use_tracker=bool(cam_section.get("use_tracker", True)),
             clock=clock,
             config=cam_cfg,
             on_event=on_cam_event,
@@ -114,12 +159,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_udp:
         udp_source = UdpRadarSource(
-            host=args.host,
-            port=args.udp_port,
+            host=udp_host,
+            port=udp_port,
             clock=clock,
+            config=radar_cfg,
             on_event=on_udp_event,
             recorder=recorder,
         )
+        store.udp_source = udp_source
 
     app = create_app(
         store=store,
@@ -127,30 +174,31 @@ def main(argv: list[str] | None = None) -> int:
         udp_source=udp_source,
         fusion=fusion,
         recorder=recorder,
+        alert_dispatcher=alert_dispatcher,
         clock=clock,
         port=args.port,
+        config_path=args.config,
     )
 
     stop_ticker = threading.Event()
 
     def fusion_ticker() -> None:
         while not stop_ticker.is_set():
-            fusion_ev = fusion.tick(clock.now_s())
-            with store._lock:
-                store._devices[fusion_ev["device_id"]] = fusion_ev
-            stop_ticker.wait(1.0)
+            store.step_fusion_tick()
+            stop_ticker.wait(0.5)
 
     ticker_thread = threading.Thread(target=fusion_ticker, name="fusion-ticker", daemon=True)
 
     try:
         if udp_source is not None:
             udp_source.start()
-            print(f"[OK] UDP radar listener started on 0.0.0.0:{args.udp_port}")
+            print(f"[OK] UDP radar listener started on {udp_host}:{udp_port}")
         if camera_source is not None:
             camera_source.start()
             print(
-                f"[OK] Camera source started (source={args.source}, "
-                f"device={camera_source.pose.device}, profile={args.profile})"
+                f"[OK] Camera source started (source={source}, "
+                f"device={camera_source.pose.device}, profile={mode}, "
+                f"tracker={camera_source.pose.use_tracker})"
             )
         ticker_thread.start()
 
@@ -169,6 +217,9 @@ def main(argv: list[str] | None = None) -> int:
             camera_source.stop()
         if udp_source is not None:
             udp_source.stop()
+        alert_dispatcher.stop()
+        store.close()
+        fusion.close()
     return 0
 
 

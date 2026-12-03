@@ -1,4 +1,4 @@
-"""FastAPI monitoring server for Fall Detection System v2 (HTTP + SSE + MJPEG)."""
+"""FastAPI monitoring server for Fall Detection System v2.2 (HTTP + SSE + MJPEG + Hot Config)."""
 
 from __future__ import annotations
 
@@ -16,18 +16,35 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from fall_recog.protocol import MonotonicClock, make_event, validate_event
+from fall_recog.protocol import (
+    MonotonicClock,
+    make_event,
+    resolve_profile_thresholds,
+    validate_event,
+)
+from pc.alerts import AlertDispatcher
+from pc.config import load_config_dict, save_config_dict
 from pc.recorder import SessionRecorder, list_snapshots, save_snapshot
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
+_LAN_CACHE_LOCK = threading.Lock()
+_LAN_CACHE: tuple[int, float, list[str]] | None = None
 
-def get_lan_urls(port: int) -> list[str]:
-    """Discover local/LAN HTTP URLs so mobile devices on the same hotspot can connect."""
+
+def get_lan_urls(port: int, *, cache_ttl_s: float = 30.0) -> list[str]:
+    """Discover local/LAN HTTP URLs with short TTL caching so async routes never stall."""
+    global _LAN_CACHE
+    now = time.monotonic()
+    with _LAN_CACHE_LOCK:
+        if _LAN_CACHE is not None and _LAN_CACHE[0] == port and (now - _LAN_CACHE[1]) < cache_ttl_s:
+            return list(_LAN_CACHE[2])
+
     urls = [f"http://127.0.0.1:{port}"]
     seen = {"127.0.0.1"}
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
         sock.connect(("8.8.8.8", 80))
         ip = sock.getsockname()[0]
         sock.close()
@@ -44,6 +61,9 @@ def get_lan_urls(port: int) -> list[str]:
                 urls.append(f"http://{ip}:{port}")
     except OSError:
         pass
+
+    with _LAN_CACHE_LOCK:
+        _LAN_CACHE = (port, now, list(urls))
     return urls
 
 
@@ -69,36 +89,50 @@ def _make_placeholder_jpeg(text: str = "CAM-1 WAITING FOR VIDEO...") -> bytes:
 
 
 class EventStore:
-    """Thread-safe event repository, auto-snapshot trigger, and SSE fan-out."""
+    """Thread-safe event repository, synchronized fusion coordinator, snapshots, and SSE fan-out."""
 
     def __init__(
         self,
         clock: MonotonicClock | None = None,
         fusion: Any | None = None,
         camera_source: Any | None = None,
+        udp_source: Any | None = None,
         recorder: SessionRecorder | None = None,
+        alert_dispatcher: AlertDispatcher | None = None,
         strict_9_keys: bool = True,
         log_path: str | None = None,
         snapshots_dir: str = "logs/snapshots",
         port: int = 8000,
+        suppress_idle_disk_log: bool = True,
+        idle_log_interval_s: float = 5.0,
     ) -> None:
         self.clock = clock or MonotonicClock()
         self.fusion = fusion
         self.camera_source = camera_source
+        self.udp_source = udp_source
         self.recorder = recorder
+        self.alert_dispatcher = alert_dispatcher
         self.strict_9_keys = strict_9_keys
         self.log_path = log_path
         self.snapshots_dir = snapshots_dir
         self.port = port
+        self.suppress_idle_disk_log = bool(suppress_idle_disk_log)
+        self.idle_log_interval_s = max(0.5, float(idle_log_interval_s))
+
+        self._log_fh = None
         if self.log_path:
             os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
+            self._log_fh = open(self.log_path, "a", encoding="utf-8")
 
         self._lock = threading.Lock()
+        self._fusion_lock = threading.Lock()
         self._devices: dict[str, dict[str, Any]] = {}
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
         self._camera_metrics: dict[str, Any] = {}
         self._subscribers: dict[asyncio.Queue[dict[str, Any]], asyncio.AbstractEventLoop] = {}
         self._last_snapshot_mono: dict[str, float] = {}
+        self._last_disk_log: dict[str, tuple[str, str, float]] = {}
+        self._snaps_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._profile_fallback: dict[str, Any] = {
             "profile": "standard",
             "suspect_sec": 3.0,
@@ -106,11 +140,37 @@ class EventStore:
             "jitter_tolerance_s": 1.2,
         }
 
-    def _append_log(self, event: dict[str, Any]) -> None:
-        if not self.log_path:
+    def close(self) -> None:
+        with self._lock:
+            if self._log_fh is not None:
+                try:
+                    self._log_fh.close()
+                except OSError:
+                    pass
+                self._log_fh = None
+
+    def _should_log_disk_locked(self, ev: dict[str, Any]) -> bool:
+        if not self.suppress_idle_disk_log or ev["state"] != "normal":
+            return True
+        dev = ev["device_id"]
+        now = time.monotonic()
+        prev = self._last_disk_log.get(dev)
+        if prev is None or prev[0] != ev["state"] or prev[1] != ev["reason"]:
+            self._last_disk_log[dev] = (ev["state"], ev["reason"], now)
+            return True
+        if (now - prev[2]) >= self.idle_log_interval_s:
+            self._last_disk_log[dev] = (ev["state"], ev["reason"], now)
+            return True
+        return False
+
+    def _append_log_locked(self, event: dict[str, Any]) -> None:
+        if not self.log_path or not self._should_log_disk_locked(event):
             return
-        with open(self.log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        if self._log_fh is None or self._log_fh.closed:
+            self._log_fh = open(self.log_path, "a", encoding="utf-8")
+        self._log_fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        if event["state"] in ("suspect", "alarm"):
+            self._log_fh.flush()
 
     def _broadcast_locked(self, event: dict[str, Any]) -> None:
         dead: list[asyncio.Queue[dict[str, Any]]] = []
@@ -134,27 +194,47 @@ class EventStore:
                 pass
         queue.put_nowait(item)
 
-    def _maybe_capture_snapshot(self, ev: dict[str, Any]) -> None:
+    def _maybe_capture_snapshot(self, ev: dict[str, Any]) -> str | None:
         """Auto-save annotated frame on alarm or radar_veto with a 5s cooldown."""
         if self.camera_source is None:
-            return
+            return None
         tag: str | None = None
         if ev["state"] == "alarm":
             tag = f"alarm_{ev['reason']}"
         elif ev["reason"] == "radar_veto":
             tag = "radar_veto"
         if tag is None:
-            return
+            return None
 
         now = time.monotonic()
         with self._lock:
             last_t = self._last_snapshot_mono.get(tag, -1e9)
             if (now - last_t) < 5.0:
-                return
+                return None
             self._last_snapshot_mono[tag] = now
 
         jpeg = self.camera_source.get_latest_jpeg()
-        save_snapshot(jpeg, tag=tag, snapshots_dir=self.snapshots_dir)
+        saved = save_snapshot(jpeg, tag=tag, snapshots_dir=self.snapshots_dir)
+        if saved is not None:
+            with self._lock:
+                self._snaps_cache = None
+            return saved["name"]
+        return None
+
+    def _get_cached_snapshots(self, limit: int = 8) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            if self._snaps_cache is not None and (now - self._snaps_cache[0]) < 1.5:
+                return list(self._snaps_cache[1])[:limit]
+        snaps = list_snapshots(self.snapshots_dir, limit=max(limit, 20))
+        with self._lock:
+            self._snaps_cache = (now, snaps)
+        return snaps[:limit]
+
+    def _handle_post_event_effects(self, ev: dict[str, Any]) -> None:
+        snap_name = self._maybe_capture_snapshot(ev)
+        if ev["state"] == "alarm" and self.alert_dispatcher is not None:
+            self.alert_dispatcher.notify_alarm(ev, snapshot_name=snap_name)
 
     def ingest_event(
         self,
@@ -163,7 +243,7 @@ class EventStore:
         camera_metrics: dict[str, Any] | None = None,
         run_fusion: bool = False,
     ) -> dict[str, Any]:
-        """Validate, store, optionally fuse, snapshot, log, and broadcast an event."""
+        """Validate, store, optionally fuse, snapshot, notify, log, and broadcast an event."""
         ev = validate_event(raw_event, strict_keys=self.strict_9_keys)
         fusion_ev: dict[str, Any] | None = None
 
@@ -172,26 +252,49 @@ class EventStore:
             self._history.appendleft(ev)
             if camera_metrics is not None:
                 self._camera_metrics = dict(camera_metrics)
-            self._append_log(ev)
+            self._append_log_locked(ev)
             self._broadcast_locked(ev)
 
-        if run_fusion and self.fusion is not None:
-            now_s = self.clock.now_s()
-            if ev["device_id"] == "cam-1":
-                fusion_ev = self.fusion.update_camera(ev, now_s)
-            elif ev["device_id"] == "ws63-1":
-                fusion_ev = self.fusion.update_radar(ev, now_s)
+        if run_fusion and self.fusion is not None and ev["device_id"] in ("cam-1", "ws63-1"):
+            with self._fusion_lock:
+                now_s = self.clock.now_s()
+                if ev["device_id"] == "cam-1":
+                    fusion_ev = self.fusion.update_camera(ev, now_s)
+                else:
+                    fusion_ev = self.fusion.update_radar(ev, now_s)
+                if fusion_ev is not None:
+                    with self._lock:
+                        self._devices[fusion_ev["device_id"]] = fusion_ev
+                        self._history.appendleft(fusion_ev)
+                        self._append_log_locked(fusion_ev)
+                        self._broadcast_locked(fusion_ev)
             if fusion_ev is not None:
-                with self._lock:
-                    self._devices[fusion_ev["device_id"]] = fusion_ev
-                    self._history.appendleft(fusion_ev)
-                    self._append_log(fusion_ev)
-                    self._broadcast_locked(fusion_ev)
-                self._maybe_capture_snapshot(fusion_ev)
+                self._handle_post_event_effects(fusion_ev)
         elif ev["device_id"] == "cam-1":
-            self._maybe_capture_snapshot(ev)
+            self._handle_post_event_effects(ev)
 
         return ev
+
+    def step_fusion_tick(self) -> dict[str, Any] | None:
+        """Advance fusion timeout/degradation check; emit logs/SSE/snapshot if state/mode changed."""
+        if self.fusion is None:
+            return None
+        with self._fusion_lock:
+            now_s = self.clock.now_s()
+            if hasattr(self.fusion, "tick_with_change"):
+                fusion_ev, changed = self.fusion.tick_with_change(now_s)
+            else:
+                fusion_ev = self.fusion.tick(now_s)
+                changed = False
+            with self._lock:
+                self._devices[fusion_ev["device_id"]] = fusion_ev
+                if changed:
+                    self._history.appendleft(fusion_ev)
+                    self._append_log_locked(fusion_ev)
+                    self._broadcast_locked(fusion_ev)
+        if changed:
+            self._handle_post_event_effects(fusion_ev)
+        return fusion_ev
 
     def update_camera_metrics(self, metrics: dict[str, Any]) -> None:
         with self._lock:
@@ -203,28 +306,29 @@ class EventStore:
         suspect_sec: float | None = None,
         alarm_sec: float | None = None,
     ) -> dict[str, Any]:
+        """Synchronize detection profile across camera, radar, and fallback cache."""
+        cam_res: dict[str, Any] | None = None
         if self.camera_source is not None and hasattr(self.camera_source, "set_profile"):
-            res = self.camera_source.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
-            with self._lock:
-                self._profile_fallback = dict(res)
-            return res
+            cam_res = self.camera_source.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
+        if self.udp_source is not None and hasattr(self.udp_source, "set_profile"):
+            self.udp_source.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
 
-        mode = profile.strip().lower()
-        presets = {"standard": (3.0, 8.0), "demo": (1.0, 3.0)}
+        if cam_res is not None:
+            with self._lock:
+                self._profile_fallback = dict(cam_res)
+            return cam_res
+
         with self._lock:
-            if mode in presets:
-                s_sec, a_sec = presets[mode]
-                self._profile_fallback["profile"] = mode
-                self._profile_fallback["suspect_sec"] = s_sec
-                self._profile_fallback["alarm_sec"] = a_sec
-            else:
-                self._profile_fallback["profile"] = "custom"
-            if suspect_sec is not None:
-                self._profile_fallback["suspect_sec"] = max(0.3, float(suspect_sec))
-            if alarm_sec is not None:
-                self._profile_fallback["alarm_sec"] = max(
-                    self._profile_fallback["suspect_sec"] + 0.5, float(alarm_sec)
-                )
+            mode, s_sec, a_sec = resolve_profile_thresholds(
+                profile,
+                suspect_sec=suspect_sec,
+                alarm_sec=alarm_sec,
+                current_suspect=self._profile_fallback.get("suspect_sec", 3.0),
+                current_alarm=self._profile_fallback.get("alarm_sec", 8.0),
+            )
+            self._profile_fallback["profile"] = mode
+            self._profile_fallback["suspect_sec"] = s_sec
+            self._profile_fallback["alarm_sec"] = a_sec
             return dict(self._profile_fallback)
 
     def get_profile(self) -> dict[str, Any]:
@@ -247,8 +351,14 @@ class EventStore:
         now_s = self.clock.now_s()
         fusion_status = self.fusion.get_status(now_s) if self.fusion is not None else None
         recording_status = self.recorder.get_status() if self.recorder is not None else None
+        radar_diag = (
+            self.udp_source.get_diagnostics(now_s)
+            if (self.udp_source is not None and hasattr(self.udp_source, "get_diagnostics"))
+            else None
+        )
+        alert_status = self.alert_dispatcher.get_status() if self.alert_dispatcher is not None else None
         profile_info = self.get_profile()
-        snaps = list_snapshots(self.snapshots_dir, limit=8)
+        snaps = self._get_cached_snapshots(limit=8)
         with self._lock:
             return {
                 "t_ms": self.clock.now_ms(),
@@ -256,6 +366,8 @@ class EventStore:
                 "history": list(self._history)[:50],
                 "camera_metrics": dict(self._camera_metrics),
                 "fusion_status": fusion_status,
+                "radar_diag": radar_diag,
+                "alert_status": alert_status,
                 "profile": profile_info,
                 "recording": recording_status,
                 "snapshots": snaps,
@@ -270,37 +382,47 @@ def create_app(
     udp_source: Any | None = None,
     fusion: Any | None = None,
     recorder: SessionRecorder | None = None,
+    alert_dispatcher: AlertDispatcher | None = None,
     clock: MonotonicClock | None = None,
     snapshots_dir: str = "logs/snapshots",
     port: int = 8000,
+    config_path: str | Path | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app for Fall Detection v2."""
+    """Create the FastAPI app for Fall Detection v2.2."""
     shared_clock = clock or (store.clock if store else MonotonicClock())
     shared_fusion = fusion if fusion is not None else (store.fusion if store else None)
     shared_recorder = recorder if recorder is not None else (store.recorder if store else SessionRecorder())
+    shared_alerts = alert_dispatcher if alert_dispatcher is not None else (store.alert_dispatcher if store else None)
     shared_store = store or EventStore(
         clock=shared_clock,
         fusion=shared_fusion,
         camera_source=camera_source,
+        udp_source=udp_source,
         recorder=shared_recorder,
+        alert_dispatcher=shared_alerts,
         snapshots_dir=snapshots_dir,
         port=port,
     )
     if shared_store.camera_source is None and camera_source is not None:
         shared_store.camera_source = camera_source
+    if shared_store.udp_source is None and udp_source is not None:
+        shared_store.udp_source = udp_source
     if shared_store.recorder is None and shared_recorder is not None:
         shared_store.recorder = shared_recorder
+    if shared_store.alert_dispatcher is None and shared_alerts is not None:
+        shared_store.alert_dispatcher = shared_alerts
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
 
-    app = FastAPI(title="Fall Detection v2 Monitor", version="2.1.0", lifespan=lifespan)
+    app = FastAPI(title="Fall Detection v2.2 Monitor", version="2.2.0", lifespan=lifespan)
     app.state.store = shared_store
     app.state.camera_source = camera_source
     app.state.udp_source = udp_source
     app.state.fusion = shared_fusion
     app.state.recorder = shared_recorder
+    app.state.alert_dispatcher = shared_alerts
     app.state.clock = shared_clock
 
     @app.get("/")
@@ -309,15 +431,27 @@ def create_app(
 
     @app.get("/api/state")
     async def get_state() -> JSONResponse:
-        if shared_fusion is not None:
-            fusion_ev = shared_fusion.tick(shared_clock.now_s())
-            with shared_store._lock:
-                shared_store._devices[fusion_ev["device_id"]] = fusion_ev
+        shared_store.step_fusion_tick()
         if camera_source is not None:
             _ev, metrics = camera_source.get_latest_state()
             if metrics:
                 shared_store.update_camera_metrics(metrics)
         return JSONResponse(shared_store.snapshot())
+
+    @app.get("/api/telemetry")
+    async def get_telemetry(limit: int = 80) -> JSONResponse:
+        lim = max(10, min(200, int(limit)))
+        cam_series = (
+            camera_source.get_telemetry_series(limit=lim)
+            if (camera_source is not None and hasattr(camera_source, "get_telemetry_series"))
+            else []
+        )
+        radar_series = (
+            udp_source.get_telemetry_series(limit=lim)
+            if (udp_source is not None and hasattr(udp_source, "get_telemetry_series"))
+            else []
+        )
+        return JSONResponse({"camera": cam_series, "radar": radar_series})
 
     @app.post("/api/events")
     async def post_event(request: Request) -> JSONResponse:
@@ -343,6 +477,93 @@ def create_app(
         updated = shared_store.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
         return JSONResponse({"ok": True, "profile": updated, "snapshot": shared_store.snapshot()})
 
+    @app.post("/api/privacy")
+    async def set_privacy(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        enabled = bool(body.get("enabled", False))
+        if camera_source is not None and hasattr(camera_source, "set_privacy_mode"):
+            enabled = camera_source.set_privacy_mode(enabled)
+            _ev, metrics = camera_source.get_latest_state()
+            if metrics:
+                metrics["privacy_mode"] = enabled
+                shared_store.update_camera_metrics(metrics)
+        return JSONResponse({"ok": True, "privacy_mode": enabled, "snapshot": shared_store.snapshot()})
+
+    @app.get("/api/config")
+    async def get_config() -> JSONResponse:
+        cam_cfg = (
+            camera_source.get_config_snapshot()
+            if (camera_source is not None and hasattr(camera_source, "get_config_snapshot"))
+            else shared_store.get_profile()
+        )
+        alert_cfg = shared_alerts.get_status() if shared_alerts is not None else {}
+        return JSONResponse({"camera": cam_cfg, "alerts": alert_cfg})
+
+    @app.post("/api/config")
+    async def update_config(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+
+        cam_body = body.get("camera", body)
+        if camera_source is not None and hasattr(camera_source, "update_thresholds") and isinstance(cam_body, dict):
+            camera_source.update_thresholds(cam_body)
+            _ev, metrics = camera_source.get_latest_state()
+            if metrics:
+                shared_store.update_camera_metrics(metrics)
+
+        alert_body = body.get("alerts")
+        if shared_alerts is not None and isinstance(alert_body, dict):
+            shared_alerts.update_settings(
+                webhook_url=alert_body.get("webhook_url"),
+                webhook_cooldown_s=alert_body.get("webhook_cooldown_s"),
+                voice_enabled=alert_body.get("voice_enabled"),
+                voice_cooldown_s=alert_body.get("voice_cooldown_s"),
+            )
+
+        saved_path = None
+        if body.get("save"):
+            disk_cfg = load_config_dict(config_path)
+            if camera_source is not None and hasattr(camera_source, "get_config_snapshot"):
+                disk_cfg["camera"].update(camera_source.get_config_snapshot())
+            if shared_alerts is not None:
+                st = shared_alerts.get_status()
+                disk_cfg["alerts"]["webhook_url"] = st["webhook_url"]
+                disk_cfg["alerts"]["webhook_cooldown_s"] = st["webhook_cooldown_s"]
+                disk_cfg["alerts"]["voice_enabled"] = st["voice_enabled"]
+                disk_cfg["alerts"]["voice_cooldown_s"] = st["voice_cooldown_s"]
+            saved_path = str(save_config_dict(disk_cfg, config_path))
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "saved_path": saved_path,
+                "snapshot": shared_store.snapshot(),
+            }
+        )
+
+    @app.post("/api/alerts/test")
+    async def test_alert() -> JSONResponse:
+        if shared_alerts is None:
+            raise HTTPException(status_code=400, detail="Alert dispatcher not configured")
+        ev = make_event(
+            device_id="fusion-1",
+            t_ms=shared_clock.now_ms(),
+            frame_id=0,
+            state="alarm",
+            action="fall",
+            reason="manual_test",
+            rng=1.55,
+            vel=-1.10,
+            human=1,
+        )
+        queued = shared_alerts.notify_alarm(ev, force=True)
+        return JSONResponse({"ok": True, "queued": queued, "alert_status": shared_alerts.get_status()})
+
     @app.post("/api/record/start")
     async def start_recording(request: Request) -> JSONResponse:
         try:
@@ -355,19 +576,31 @@ def create_app(
         status = shared_recorder.start(scenario=scenario, label=label, fps=fps)
         return JSONResponse({"ok": True, "recording": status})
 
+    @app.post("/api/record/mark")
+    async def mark_recording_fall(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        fall_start_s = body.get("fall_start_s")
+        res = shared_recorder.mark_fall(fall_start_s=None if fall_start_s is None else float(fall_start_s))
+        return JSONResponse({"ok": True, **res})
+
     @app.post("/api/record/stop")
     async def stop_recording(request: Request) -> JSONResponse:
         try:
             body = await request.json()
         except Exception:
             body = {}
-        fall_start_s = float(body.get("fall_start_s", 0.0) or 0.0)
-        result = shared_recorder.stop(fall_start_s=fall_start_s)
+        raw_fall_s = body.get("fall_start_s")
+        fall_start_s = None if raw_fall_s is None else float(raw_fall_s)
+        discard = bool(body.get("discard", False))
+        result = shared_recorder.stop(fall_start_s=fall_start_s, discard=discard)
         return JSONResponse({"ok": True, "result": result, "recording": shared_recorder.get_status()})
 
     @app.get("/api/snapshots")
     async def get_snapshots() -> JSONResponse:
-        return JSONResponse({"snapshots": list_snapshots(shared_store.snapshots_dir, limit=20)})
+        return JSONResponse({"snapshots": shared_store._get_cached_snapshots(limit=20)})
 
     @app.get("/api/snapshots/{filename}")
     async def get_snapshot_file(filename: str) -> FileResponse:
@@ -387,12 +620,18 @@ def create_app(
         if udp_source is not None:
             udp_source.reset()
         if shared_fusion is not None:
-            fusion_ev = shared_fusion.reset(now_s)
-            shared_store.ingest_event(fusion_ev, run_fusion=False)
+            with shared_store._fusion_lock:
+                fusion_ev = shared_fusion.reset(now_s)
+                with shared_store._lock:
+                    shared_store._devices[fusion_ev["device_id"]] = fusion_ev
+                    shared_store._history.appendleft(fusion_ev)
+                    shared_store._append_log_locked(fusion_ev)
+                    shared_store._broadcast_locked(fusion_ev)
 
+        snap_devices = shared_store.snapshot()["devices"]
         for dev_id in ("cam-1", "ws63-1"):
-            if dev_id in shared_store.snapshot()["devices"]:
-                prev = shared_store.snapshot()["devices"][dev_id]
+            if dev_id in snap_devices:
+                prev = snap_devices[dev_id]
                 shared_store.ingest_event(
                     make_event(
                         device_id=dev_id,
@@ -417,9 +656,9 @@ def create_app(
             body = {}
         mode = str(body.get("mode", "normal")).lower()
         now_ms = shared_clock.now_ms()
-        snap = shared_store.snapshot()
-        prev_ws = snap["devices"].get("ws63-1", {})
-        next_fid = int(prev_ws.get("frame_id", 0)) + 1
+        with shared_store._lock:
+            prev_ws = shared_store._devices.get("ws63-1", {})
+            next_fid = int(prev_ws.get("frame_id", 0)) + 1
 
         if mode == "suspect":
             ev = make_event(

@@ -6,3 +6,4 @@ numpy>=2.0.0
 scipy>=1.14.0
 pyserial>=3.5
 httpx>=0.28.0
+lap>=0.5.12

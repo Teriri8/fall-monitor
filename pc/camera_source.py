@@ -1,4 +1,4 @@
-"""Camera capture, YOLOv8n-pose inference, and 3-criterion fall detector."""
+"""Camera capture, YOLOv8n-pose tracking, multi-person fall detection & privacy overlay."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import os
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import cv2
 import numpy as np
 
-from fall_recog.protocol import MonotonicClock, make_event
+from fall_recog.protocol import MonotonicClock, make_event, resolve_profile_thresholds
 
 DEFAULT_USB_CAMERA_INDEX = 1  # Verified external USB camera ("HD video") via DirectShow
 
@@ -120,11 +120,12 @@ class PoseObservation:
     frame_w: int
     frame_h: int
     keypoints: np.ndarray | None = None  # shape (17, 3) -> x, y, conf
+    track_id: int | None = None
 
 
 @dataclass(slots=True)
 class CameraFallConfig:
-    """Thresholds for v2 Section 7.1 & 7.2 three-criterion fall state machine."""
+    """Thresholds for v2.2 multi-criterion fall state machine."""
 
     wh_fall_thresh: float = 1.20
     wh_stand_thresh: float = 0.85
@@ -140,13 +141,23 @@ class CameraFallConfig:
     kp_prev_min: int = 8
     kp_loss_wh_jump: float = 0.35
     slow_slump_confirm_s: float = 1.00
+    slow_slump_extra_suspect_s: float = 1.50
+    slow_slump_extra_alarm_s: float = 4.00
+    axial_height_drop_ratio: float = 0.52
+    axial_hip_drop_norm: float = 0.18
+    axial_min_wh: float = 0.60
     suspect_sec: float = 3.0
     alarm_sec: float = 8.0
     jitter_tolerance_s: float = 1.20
     recover_sec: float = 0.80
+    intermediate_recover_sec: float = 4.00
     missing_normal_frames: int = 15
+    missing_normal_sec: float = 0.60
     missing_alarm_hold_sec: float = 8.0
     min_box_area_ratio: float = 0.015
+    privacy_mode: bool = False
+    mjpeg_max_width: int = 854
+    safe_zones: list[list[float]] = field(default_factory=list)
     profile: str = "standard"
 
 
@@ -154,6 +165,15 @@ PROFILE_PRESETS: dict[str, tuple[float, float]] = {
     "standard": (3.0, 8.0),
     "demo": (1.0, 3.0),
 }
+
+
+def _valid_kp(keypoints: np.ndarray, idx: int, conf_thresh: float) -> tuple[float, float] | None:
+    if keypoints is None or len(keypoints) <= idx:
+        return None
+    x, y, c = float(keypoints[idx, 0]), float(keypoints[idx, 1]), float(keypoints[idx, 2])
+    if c >= conf_thresh and (x > 0.0 or y > 0.0):
+        return (x, y)
+    return None
 
 
 def _extract_midpoint(
@@ -166,9 +186,9 @@ def _extract_midpoint(
         return None
     pts: list[tuple[float, float]] = []
     for idx in (idx_a, idx_b):
-        x, y, c = float(keypoints[idx, 0]), float(keypoints[idx, 1]), float(keypoints[idx, 2])
-        if c >= conf_thresh and (x > 0.0 or y > 0.0):
-            pts.append((x, y))
+        pt = _valid_kp(keypoints, idx, conf_thresh)
+        if pt is not None:
+            pts.append(pt)
     if not pts:
         return None
     return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
@@ -178,11 +198,32 @@ def compute_torso_angle_deg(
     keypoints: np.ndarray | None,
     conf_thresh: float = 0.30,
 ) -> float | None:
-    """Compute torso angle relative to vertical downward axis (0=upright, 90=horizontal)."""
-    shoulder = _extract_midpoint(keypoints, 5, 6, conf_thresh)
-    hip = _extract_midpoint(keypoints, 11, 12, conf_thresh)
-    if shoulder is None or hip is None:
+    """Compute torso angle relative to vertical downward axis (0=upright, 90=horizontal).
+
+    Uses shoulder/hip midpoints when symmetric keypoints are visible, and falls back to
+    same-side pairs (5->11 or 6->12) on single-side occlusion to avoid cross-body skew.
+    """
+    if keypoints is None or len(keypoints) <= 12:
         return None
+
+    l_sh = _valid_kp(keypoints, 5, conf_thresh)
+    r_sh = _valid_kp(keypoints, 6, conf_thresh)
+    l_hp = _valid_kp(keypoints, 11, conf_thresh)
+    r_hp = _valid_kp(keypoints, 12, conf_thresh)
+
+    if l_sh and r_sh and l_hp and r_hp:
+        shoulder = ((l_sh[0] + r_sh[0]) * 0.5, (l_sh[1] + r_sh[1]) * 0.5)
+        hip = ((l_hp[0] + r_hp[0]) * 0.5, (l_hp[1] + r_hp[1]) * 0.5)
+    elif l_sh and l_hp and not (r_sh and r_hp):
+        shoulder, hip = l_sh, l_hp
+    elif r_sh and r_hp and not (l_sh and l_hp):
+        shoulder, hip = r_sh, r_hp
+    else:
+        shoulder = _extract_midpoint(keypoints, 5, 6, conf_thresh)
+        hip = _extract_midpoint(keypoints, 11, 12, conf_thresh)
+        if shoulder is None or hip is None:
+            return None
+
     dx = hip[0] - shoulder[0]
     dy = hip[1] - shoulder[1]
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
@@ -190,8 +231,25 @@ def compute_torso_angle_deg(
     return math.degrees(math.atan2(abs(dx), dy))
 
 
+def normalize_safe_zones(zones: Any) -> list[list[float]]:
+    """Normalize ROI safe zones into clipped [x1, y1, x2, y2] in 0..1 coordinates."""
+    out: list[list[float]] = []
+    if not isinstance(zones, (list, tuple)):
+        return out
+    for z in zones:
+        if not isinstance(z, (list, tuple)) or len(z) != 4:
+            continue
+        try:
+            x1, y1, x2, y2 = [max(0.0, min(1.0, float(v))) for v in z]
+        except (TypeError, ValueError):
+            continue
+        if x2 > x1 + 0.02 and y2 > y1 + 0.02:
+            out.append([round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)])
+    return out
+
+
 class CameraFallDetector:
-    """Three-criterion fall detector (bbox ratio, torso angle, hip vertical velocity)."""
+    """Multi-criterion fall detector (bbox ratio, torso angle, hip velocity, axial drop, ROI)."""
 
     def __init__(
         self,
@@ -213,8 +271,12 @@ class CameraFallDetector:
         self._lying_start_s: float | None = None
         self._last_lying_seen_s: float | None = None
         self._stand_start_s: float | None = None
+        self._non_lying_start_s: float | None = None
         self._missing_frames = 0
         self._missing_start_s: float | None = None
+        self._had_standing_baseline = False
+        self._stand_bh_norm: float | None = None
+        self._stand_hip_y_norm: float | None = None
 
     def set_profile(
         self,
@@ -223,18 +285,16 @@ class CameraFallDetector:
         alarm_sec: float | None = None,
     ) -> dict[str, Any]:
         """Switch timing preset ('standard' 3s/8s or 'demo' 1s/3s) or custom thresholds."""
-        mode = profile.strip().lower()
-        if mode in PROFILE_PRESETS:
-            s_sec, a_sec = PROFILE_PRESETS[mode]
-            self.cfg.profile = mode
-            self.cfg.suspect_sec = s_sec
-            self.cfg.alarm_sec = a_sec
-        else:
-            self.cfg.profile = "custom"
-        if suspect_sec is not None:
-            self.cfg.suspect_sec = max(0.3, float(suspect_sec))
-        if alarm_sec is not None:
-            self.cfg.alarm_sec = max(self.cfg.suspect_sec + 0.5, float(alarm_sec))
+        mode, s_sec, a_sec = resolve_profile_thresholds(
+            profile,
+            suspect_sec=suspect_sec,
+            alarm_sec=alarm_sec,
+            current_suspect=self.cfg.suspect_sec,
+            current_alarm=self.cfg.alarm_sec,
+        )
+        self.cfg.profile = mode
+        self.cfg.suspect_sec = s_sec
+        self.cfg.alarm_sec = a_sec
         return self.get_profile()
 
     def get_profile(self) -> dict[str, Any]:
@@ -292,6 +352,12 @@ class CameraFallDetector:
                 return True
         return False
 
+    def _point_in_safe_zone(self, cx_norm: float, cy_norm: float) -> bool:
+        for z in self.cfg.safe_zones:
+            if len(z) == 4 and z[0] <= cx_norm <= z[2] and z[1] <= cy_norm <= z[3]:
+                return True
+        return False
+
     def update(
         self,
         obs: PoseObservation,
@@ -307,16 +373,18 @@ class CameraFallDetector:
             self._missing_frames += 1
             if self._missing_start_s is None:
                 self._missing_start_s = now_s
-            human = 0 if self._missing_frames >= cfg.missing_normal_frames else 1
+            missing_elapsed = now_s - self._missing_start_s
+            human = 0 if (missing_elapsed >= cfg.missing_normal_sec or self._missing_frames >= cfg.missing_normal_frames) else 1
 
             if self.state in ("suspect", "alarm"):
-                if (now_s - self._missing_start_s) >= cfg.missing_alarm_hold_sec:
+                if missing_elapsed >= cfg.missing_alarm_hold_sec:
                     self.state = "normal"
                     self.action = "none"
                     self.reason = "no_human"
                     self._lying_start_s = None
                     self._last_lying_seen_s = None
                     self._recent_impact_s = None
+                    self._non_lying_start_s = None
             else:
                 if human == 0:
                     self.action = "none"
@@ -347,6 +415,9 @@ class CameraFallDetector:
                 "hip_vy": 0.0,
                 "visible_kps": 0,
                 "lying_elapsed_s": 0.0 if self._lying_start_s is None else round(now_s - self._lying_start_s, 2),
+                "in_safe_zone": False,
+                "axial_drop": False,
+                "track_id": obs.track_id,
                 "profile": cfg.profile,
                 "suspect_sec": cfg.suspect_sec,
                 "alarm_sec": cfg.alarm_sec,
@@ -361,11 +432,15 @@ class CameraFallDetector:
         bh = max(1.0, float(y2 - y1))
         wh_ratio = bw / bh
         hw_ratio = bh / bw
+        frame_h = max(1.0, float(obs.frame_h))
+        frame_w = max(1.0, float(obs.frame_w))
+        bh_norm = bh / frame_h
+        cx_norm = ((x1 + x2) * 0.5) / frame_w
 
         torso_angle_deg = compute_torso_angle_deg(obs.keypoints, cfg.kp_conf_thresh)
         hip_mid = _extract_midpoint(obs.keypoints, 11, 12, cfg.kp_conf_thresh)
         hip_y_px = hip_mid[1] if hip_mid is not None else (y1 + y2) * 0.5
-        hip_y_norm = hip_y_px / max(1.0, float(obs.frame_h))
+        hip_y_norm = hip_y_px / frame_h
         hip_vy = self._compute_hip_vy(now_s, hip_y_norm)
 
         visible_kps = 0
@@ -385,6 +460,30 @@ class CameraFallDetector:
             wh_ratio <= cfg.wh_stand_thresh
             and (torso_angle_deg is None or torso_angle_deg <= cfg.torso_stand_max_deg)
         )
+        if is_standing:
+            self._had_standing_baseline = True
+            self._stand_bh_norm = (
+                bh_norm if self._stand_bh_norm is None else (0.85 * self._stand_bh_norm + 0.15 * bh_norm)
+            )
+            self._stand_hip_y_norm = (
+                hip_y_norm
+                if self._stand_hip_y_norm is None
+                else (0.85 * self._stand_hip_y_norm + 0.15 * hip_y_norm)
+            )
+
+        # Axial (front/back toward camera) fall pose check
+        axial_drop = False
+        if self._stand_bh_norm is not None and self._stand_hip_y_norm is not None:
+            height_ratio = bh_norm / max(1e-3, self._stand_bh_norm)
+            hip_drop = hip_y_norm - self._stand_hip_y_norm
+            if (
+                height_ratio <= cfg.axial_height_drop_ratio
+                and hip_drop >= cfg.axial_hip_drop_norm
+                and wh_ratio >= cfg.axial_min_wh
+                and (torso_angle_deg is None or torso_angle_deg >= 38.0)
+            ):
+                axial_drop = True
+
         is_lying = (
             (
                 wh_ratio >= cfg.wh_fall_thresh
@@ -395,9 +494,13 @@ class CameraFallDetector:
                 and torso_angle_deg >= cfg.torso_high_angle_deg
                 and wh_ratio >= cfg.torso_high_angle_wh
             )
+            or axial_drop
         )
 
+        in_safe_zone = self._point_in_safe_zone(cx_norm, hip_y_norm)
+
         if is_lying:
+            self._non_lying_start_s = None
             if self._lying_start_s is None:
                 self._lying_start_s = now_s
             self._last_lying_seen_s = now_s
@@ -408,23 +511,49 @@ class CameraFallDetector:
                 self._recent_impact_s is not None
                 and (self._lying_start_s - self._recent_impact_s) <= cfg.impact_memory_s
             )
-            fall_reason = self._recent_impact_reason if has_impact else "posture_change"
-            eligible = has_impact or kp_loss_hit or lying_elapsed >= cfg.slow_slump_confirm_s
+            if has_impact:
+                fall_reason = self._recent_impact_reason
+            elif axial_drop:
+                fall_reason = "axial_drop"
+            elif self._had_standing_baseline:
+                fall_reason = "slow_slump"
+            else:
+                fall_reason = "posture_change"
 
-            if eligible and (lying_elapsed + 1e-6) >= cfg.alarm_sec:
-                self.state = "alarm"
-                self.action = "fall"
-                self.reason = fall_reason
-            elif eligible and (lying_elapsed + 1e-6) >= cfg.suspect_sec:
-                self.state = "suspect"
-                self.action = "fall"
-                self.reason = fall_reason
-            elif self.state == "normal":
-                self.action = "lying" if lying_elapsed >= 0.3 else "move"
-                self.reason = fall_reason if has_impact else "posture_change"
+            if in_safe_zone and not has_impact:
+                # Inside sofa/bed ROI without rapid impact -> suppress false fall alarm
+                if self.state == "normal":
+                    self.action = "lying_safe"
+                    self.reason = "safe_zone"
+            else:
+                # Apply slightly longer confirmation for slow non-impact slumps when we saw prior standing
+                is_slow_slump = self._had_standing_baseline and not has_impact and not kp_loss_hit and not axial_drop
+                if is_slow_slump:
+                    extra_s = 0.5 if cfg.profile == "demo" else cfg.slow_slump_extra_suspect_s
+                    extra_a = 1.0 if cfg.profile == "demo" else cfg.slow_slump_extra_alarm_s
+                    eff_suspect = cfg.suspect_sec + extra_s
+                    eff_alarm = cfg.alarm_sec + extra_a
+                else:
+                    eff_suspect = cfg.suspect_sec
+                    eff_alarm = cfg.alarm_sec
+
+                eligible = has_impact or kp_loss_hit or axial_drop or lying_elapsed >= cfg.slow_slump_confirm_s
+
+                if eligible and (lying_elapsed + 1e-6) >= eff_alarm:
+                    self.state = "alarm"
+                    self.action = "fall"
+                    self.reason = fall_reason
+                elif eligible and (lying_elapsed + 1e-6) >= eff_suspect:
+                    self.state = "suspect"
+                    self.action = "fall"
+                    self.reason = fall_reason
+                elif self.state == "normal":
+                    self.action = "lying" if lying_elapsed >= 0.3 else "move"
+                    self.reason = fall_reason if has_impact else "posture_change"
         else:
             lying_elapsed = 0.0
             if is_standing:
+                self._non_lying_start_s = None
                 if self._stand_start_s is None:
                     self._stand_start_s = now_s
                 if (now_s - self._stand_start_s) >= cfg.recover_sec:
@@ -440,7 +569,18 @@ class CameraFallDetector:
                     self.reason = "idle"
             else:
                 self._stand_start_s = None
-                if (
+                if self._non_lying_start_s is None:
+                    self._non_lying_start_s = now_s
+                non_lying_dur = now_s - self._non_lying_start_s
+
+                if self.state in ("suspect", "alarm") and non_lying_dur >= cfg.intermediate_recover_sec:
+                    self._lying_start_s = None
+                    self._last_lying_seen_s = None
+                    self._recent_impact_s = None
+                    self.state = "normal"
+                    self.action = "sit"
+                    self.reason = "recovered_seated"
+                elif (
                     self._lying_start_s is not None
                     and self._last_lying_seen_s is not None
                     and (now_s - self._last_lying_seen_s) <= cfg.jitter_tolerance_s
@@ -472,11 +612,129 @@ class CameraFallDetector:
             "hip_vy": round(hip_vy, 3),
             "visible_kps": visible_kps,
             "lying_elapsed_s": round(lying_elapsed, 2),
+            "in_safe_zone": in_safe_zone,
+            "axial_drop": axial_drop,
+            "track_id": obs.track_id,
             "profile": cfg.profile,
             "suspect_sec": cfg.suspect_sec,
             "alarm_sec": cfg.alarm_sec,
         }
         return event, metrics
+
+
+class MultiPersonFallManager:
+    """Maintains independent CameraFallDetector instances per ByteTrack track_id."""
+
+    _RISK_RANK = {"normal": 0, "suspect": 1, "alarm": 2}
+
+    def __init__(
+        self,
+        config: CameraFallConfig | None = None,
+        device_id: str = "cam-1",
+        stale_track_sec: float = 6.0,
+    ) -> None:
+        self.cfg = config or CameraFallConfig()
+        self.device_id = device_id
+        self.stale_track_sec = stale_track_sec
+        self.primary_detector = CameraFallDetector(config=self.cfg, device_id=device_id)
+        self._tracks: dict[int, CameraFallDetector] = {}
+        self._track_last_seen_s: dict[int, float] = {}
+        self._active_track_id: int | None = None
+
+    def reset(self) -> None:
+        self.primary_detector.reset()
+        self._tracks.clear()
+        self._track_last_seen_s.clear()
+        self._active_track_id = None
+
+    def set_profile(
+        self,
+        profile: str,
+        suspect_sec: float | None = None,
+        alarm_sec: float | None = None,
+    ) -> dict[str, Any]:
+        res = self.primary_detector.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
+        for det in self._tracks.values():
+            det.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
+        return res
+
+    def get_profile(self) -> dict[str, Any]:
+        return self.primary_detector.get_profile()
+
+    def is_tracking_fall(self) -> bool:
+        if self.primary_detector.is_tracking_fall():
+            return True
+        return any(det.is_tracking_fall() for det in self._tracks.values())
+
+    def _prune_stale(self, now_s: float) -> None:
+        stale = [
+            tid
+            for tid, seen_s in self._track_last_seen_s.items()
+            if (now_s - seen_s) > self.stale_track_sec
+        ]
+        for tid in stale:
+            self._tracks.pop(tid, None)
+            self._track_last_seen_s.pop(tid, None)
+            if self._active_track_id == tid:
+                self._active_track_id = None
+
+    def update_observations(
+        self,
+        observations: list[PoseObservation],
+        t_ms: int,
+        frame_id: int = 0,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[tuple[PoseObservation, dict[str, Any], dict[str, Any]]]]:
+        """Advance state machines for all tracked persons and return highest-risk cam-1 summary."""
+        now_s = max(0, int(t_ms)) / 1000.0
+        self._prune_stale(now_s)
+
+        if not observations or all(o.bbox is None for o in observations):
+            empty_obs = PoseObservation(
+                bbox=None,
+                frame_w=observations[0].frame_w if observations else 640,
+                frame_h=observations[0].frame_h if observations else 480,
+            )
+            if self._active_track_id is not None and self._active_track_id in self._tracks:
+                det = self._tracks[self._active_track_id]
+            else:
+                det = self.primary_detector
+            ev, m = det.update(empty_obs, t_ms=t_ms, frame_id=frame_id)
+            m["person_count"] = 0
+            return ev, m, []
+
+        per_person: list[tuple[PoseObservation, dict[str, Any], dict[str, Any]]] = []
+        for obs in observations:
+            if obs.bbox is None:
+                continue
+            if obs.track_id is None:
+                det = self.primary_detector
+            else:
+                tid = int(obs.track_id)
+                if tid not in self._tracks:
+                    self._tracks[tid] = CameraFallDetector(config=self.cfg, device_id=self.device_id)
+                det = self._tracks[tid]
+                self._track_last_seen_s[tid] = now_s
+            ev, m = det.update(obs, t_ms=t_ms, frame_id=frame_id)
+            per_person.append((obs, ev, m))
+
+        if not per_person:
+            return self.update_observations([], t_ms=t_ms, frame_id=frame_id)
+
+        def _priority_key(item: tuple[PoseObservation, dict[str, Any], dict[str, Any]]) -> tuple[int, float, float]:
+            obs, ev, m = item
+            x1, y1, x2, y2 = obs.bbox or (0.0, 0.0, 0.0, 0.0)
+            area = max(0.0, (x2 - x1) * (y2 - y1))
+            return (
+                self._RISK_RANK.get(ev["state"], 0),
+                float(m.get("lying_elapsed_s") or 0.0),
+                area,
+            )
+
+        best_obs, best_ev, best_m = max(per_person, key=_priority_key)
+        if best_obs.track_id is not None:
+            self._active_track_id = int(best_obs.track_id)
+        best_m["person_count"] = len(per_person)
+        return best_ev, best_m, per_person
 
 
 class LatestFrameGrabber:
@@ -498,7 +756,6 @@ class LatestFrameGrabber:
         self.is_live = self.kind != "file"
 
         self._lock = threading.Lock()
-        self._detector_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._cap: cv2.VideoCapture | None = None
@@ -506,6 +763,12 @@ class LatestFrameGrabber:
         self._latest_t_ms = 0
         self._frame_seq = 0
         self._file_fps = 30.0
+        self._connected = False
+
+    @property
+    def connected(self) -> bool:
+        with self._lock:
+            return self._connected
 
     def _open_capture(self) -> cv2.VideoCapture:
         if self.kind == "rtsp":
@@ -543,33 +806,51 @@ class LatestFrameGrabber:
             self._cap = self._open_capture()
             if not self._cap.isOpened():
                 raise RuntimeError(f"Failed to open video file: {self.value}")
+            self._connected = True
             return
 
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
         self._cap = self._open_capture()
-        if not self._cap.isOpened():
-            raise RuntimeError(f"Failed to open live camera source: {self.value}")
+        if self._cap.isOpened():
+            self._connected = True
+        else:
+            print(f"[CAM] Source {self.value} not ready yet; background auto-reconnect enabled.")
+            self._cap.release()
+            self._cap = None
+            self._connected = False
         self._thread = threading.Thread(target=self._reader_loop, name="frame-grabber", daemon=True)
         self._thread.start()
 
     def _reader_loop(self) -> None:
         while not self._stop_event.is_set():
             if self._cap is None or not self._cap.isOpened():
-                time.sleep(0.5)
+                with self._lock:
+                    self._connected = False
+                self._stop_event.wait(0.8)
+                if self._stop_event.is_set():
+                    break
                 try:
-                    self._cap = self._open_capture()
+                    cap = self._open_capture()
+                    if cap.isOpened():
+                        self._cap = cap
+                        with self._lock:
+                            self._connected = True
+                        print(f"[CAM] Reconnected camera source: {self.value}")
+                    else:
+                        cap.release()
+                        continue
                 except Exception:
-                    continue
-                if not self._cap.isOpened():
                     continue
 
             ret, frame = self._cap.read()
             if not ret or frame is None:
                 self._cap.release()
                 self._cap = None
-                time.sleep(0.3)
+                with self._lock:
+                    self._connected = False
+                self._stop_event.wait(0.3)
                 continue
 
             now_ms = self.clock.now_ms()
@@ -577,9 +858,10 @@ class LatestFrameGrabber:
                 self._frame_seq += 1
                 self._latest_frame = frame
                 self._latest_t_ms = now_ms
+                self._connected = True
 
-    def get_latest(self) -> tuple[np.ndarray | None, int, int]:
-        """Return (frame_copy, t_ms, frame_id) for live mode, or next sequential frame for file mode."""
+    def get_latest(self, last_seq: int = -1) -> tuple[np.ndarray | None, int, int]:
+        """Return (frame_copy, t_ms, frame_id) if newer than last_seq, or next sequential file frame."""
         if not self.is_live:
             if self._cap is None:
                 return (None, 0, self._frame_seq)
@@ -591,8 +873,8 @@ class LatestFrameGrabber:
             return (frame, t_ms, self._frame_seq)
 
         with self._lock:
-            if self._latest_frame is None:
-                return (None, 0, 0)
+            if self._latest_frame is None or self._frame_seq == last_seq:
+                return (None, self._latest_t_ms, self._frame_seq)
             return (self._latest_frame.copy(), self._latest_t_ms, self._frame_seq)
 
     def stop(self) -> None:
@@ -603,10 +885,12 @@ class LatestFrameGrabber:
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+        with self._lock:
+            self._connected = False
 
 
 class YoloPoseRunner:
-    """Thin wrapper over Ultralytics YOLOv8n-pose selecting the primary tracked person."""
+    """Wrapper over Ultralytics YOLOv8n-pose supporting ByteTrack multi-person tracking & FP16."""
 
     def __init__(
         self,
@@ -615,6 +899,8 @@ class YoloPoseRunner:
         conf: float = 0.35,
         imgsz: int = 640,
         min_box_area_ratio: float = 0.015,
+        use_half: bool = True,
+        use_tracker: bool = True,
     ) -> None:
         import torch
         from ultralytics import YOLO
@@ -625,54 +911,137 @@ class YoloPoseRunner:
         self.conf = conf
         self.imgsz = imgsz
         self.min_box_area_ratio = float(min_box_area_ratio)
+        self.use_half = bool(use_half and "cuda" in str(device).lower())
+        self.use_tracker = bool(use_tracker)
         self.model = YOLO(weights)
         self.model.to(self.device)
         self._last_center: tuple[float, float] | None = None
-        # Warm up CUDA/Tensor kernels once at init so the first live frame is fast
-        dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-        self.model.predict(dummy, device=self.device, conf=self.conf, imgsz=self.imgsz, verbose=False)
+        self._predict_kwargs: dict[str, Any] = {}
 
-    def infer(self, frame: np.ndarray, *, lock_target: bool = False) -> tuple[PoseObservation, float]:
-        t0 = time.perf_counter()
-        results = self.model.predict(
+        dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+        if self.use_half:
+            try:
+                self.model.predict(
+                    dummy,
+                    device=self.device,
+                    conf=self.conf,
+                    imgsz=self.imgsz,
+                    quantize="fp16",
+                    verbose=False,
+                )
+                self._predict_kwargs["quantize"] = "fp16"
+            except Exception:
+                self.use_half = False
+                self.model.predict(
+                    dummy, device=self.device, conf=self.conf, imgsz=self.imgsz, verbose=False
+                )
+        else:
+            self.model.predict(dummy, device=self.device, conf=self.conf, imgsz=self.imgsz, verbose=False)
+
+        if self.use_tracker:
+            self._run_model(dummy)
+            self.reset_tracker()
+
+    def reset_tracker(self) -> None:
+        """Clear ByteTrack & primary center history (e.g. between offline clips or on reset)."""
+        self._last_center = None
+        predictor = getattr(self.model, "predictor", None)
+        if predictor is not None and hasattr(predictor, "trackers"):
+            try:
+                for trk in predictor.trackers:
+                    if hasattr(trk, "reset"):
+                        trk.reset()
+            except Exception:
+                pass
+
+    def _run_model(self, frame: np.ndarray):
+        if self.use_tracker:
+            try:
+                return self.model.track(
+                    frame,
+                    device=self.device,
+                    conf=self.conf,
+                    imgsz=self.imgsz,
+                    persist=True,
+                    tracker="bytetrack.yaml",
+                    verbose=False,
+                    **self._predict_kwargs,
+                )
+            except Exception as exc:
+                print(f"[CAM] ByteTrack unavailable ({exc}), falling back to single-target predict.")
+                self.use_tracker = False
+        return self.model.predict(
             frame,
             device=self.device,
             conf=self.conf,
             imgsz=self.imgsz,
             verbose=False,
+            **self._predict_kwargs,
         )
+
+    def infer_all(self, frame: np.ndarray) -> tuple[list[PoseObservation], float]:
+        """Run YOLOv8n-pose (+ ByteTrack if enabled) and return all filtered PoseObservations."""
+        t0 = time.perf_counter()
+        results = self._run_model(frame)
         infer_ms = (time.perf_counter() - t0) * 1000.0
         h, w = frame.shape[:2]
 
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
-            return PoseObservation(bbox=None, frame_w=w, frame_h=h, keypoints=None), infer_ms
+            return ([], infer_ms)
 
         boxes_xyxy = results[0].boxes.xyxy.cpu().numpy()
+        track_ids = (
+            results[0].boxes.id.int().cpu().tolist()
+            if results[0].boxes.id is not None
+            else None
+        )
         kps_data = (
             results[0].keypoints.data.cpu().numpy()
             if results[0].keypoints is not None and results[0].keypoints.data is not None
             else None
         )
 
-        # Filter tiny distant background boxes
         frame_area = max(1.0, float(w * h))
-        candidates: list[tuple[int, float, float, float, float]] = []
+        observations: list[PoseObservation] = []
         for i, box in enumerate(boxes_xyxy):
-            bx1, by1, bx2, by2 = box
-            bw = max(1.0, float(bx2 - bx1))
-            bh = max(1.0, float(by2 - by1))
-            area_norm = (bw * bh) / frame_area
-            if area_norm >= self.min_box_area_ratio:
-                candidates.append((i, area_norm, bw / bh, (bx1 + bx2) * 0.5, (by1 + by2) * 0.5))
+            bx1, by1, bx2, by2 = [float(v) for v in box[:4]]
+            bw = max(1.0, bx2 - bx1)
+            bh = max(1.0, by2 - by1)
+            if (bw * bh) / frame_area < self.min_box_area_ratio:
+                continue
+            tid = int(track_ids[i]) if (track_ids is not None and i < len(track_ids)) else None
+            sel_kps = kps_data[i] if (kps_data is not None and i < len(kps_data)) else None
+            observations.append(
+                PoseObservation(
+                    bbox=(bx1, by1, bx2, by2),
+                    frame_w=w,
+                    frame_h=h,
+                    keypoints=sel_kps,
+                    track_id=tid,
+                )
+            )
+        return (observations, infer_ms)
 
-        if not candidates:
+    def infer(self, frame: np.ndarray, *, lock_target: bool = False) -> tuple[PoseObservation, float]:
+        """Run inference and return the primary selected PoseObservation."""
+        h, w = frame.shape[:2]
+        observations, infer_ms = self.infer_all(frame)
+        if not observations:
             return PoseObservation(bbox=None, frame_w=w, frame_h=h, keypoints=None), infer_ms
 
-        best_idx = candidates[0][0]
-        if len(candidates) > 1:
+        best = observations[0]
+        if len(observations) > 1:
             best_score = -1e9
             dist_weight = 1.15 if lock_target else 0.35
-            for i, area_norm, wh, cx, cy in candidates:
+            frame_area = max(1.0, float(w * h))
+            for obs in observations:
+                assert obs.bbox is not None
+                bx1, by1, bx2, by2 = obs.bbox
+                bw = max(1.0, bx2 - bx1)
+                bh = max(1.0, by2 - by1)
+                area_norm = (bw * bh) / frame_area
+                wh = bw / bh
+                cx, cy = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
                 wh_bonus = 0.25 if wh >= 1.15 else 0.0
                 dist_penalty = 0.0
                 if self._last_center is not None:
@@ -680,12 +1049,11 @@ class YoloPoseRunner:
                 score = area_norm + wh_bonus - dist_weight * dist_penalty
                 if score > best_score:
                     best_score = score
-                    best_idx = i
+                    best = obs
 
-        sel_box = tuple(float(v) for v in boxes_xyxy[best_idx][:4])
-        self._last_center = ((sel_box[0] + sel_box[2]) * 0.5, (sel_box[1] + sel_box[3]) * 0.5)
-        sel_kps = kps_data[best_idx] if kps_data is not None and best_idx < len(kps_data) else None
-        return PoseObservation(bbox=sel_box, frame_w=w, frame_h=h, keypoints=sel_kps), infer_ms
+        assert best.bbox is not None
+        self._last_center = ((best.bbox[0] + best.bbox[2]) * 0.5, (best.bbox[1] + best.bbox[3]) * 0.5)
+        return best, infer_ms
 
 
 def annotate_frame(
@@ -695,50 +1063,106 @@ def annotate_frame(
     metrics: dict[str, Any],
     fps: float,
     infer_ms: float,
+    *,
+    people: list[tuple[PoseObservation, dict[str, Any], dict[str, Any]]] | None = None,
+    safe_zones: list[list[float]] | None = None,
+    privacy_mode: bool = False,
 ) -> np.ndarray:
-    """Draw pose skeleton, bounding box, and telemetry HUD onto frame copy."""
-    canvas = frame.copy()
-    state = event["state"]
-    lying_elapsed = float(metrics.get("lying_elapsed_s", 0.0) or 0.0)
-    suspect_sec = float(metrics.get("suspect_sec", 3.0) or 3.0)
+    """Draw pose skeleton(s), safe zones, bounding box, and telemetry HUD onto frame."""
+    h, w = frame.shape[:2]
+    if privacy_mode:
+        canvas = np.zeros((h, w, 3), dtype=np.uint8)
+        canvas[:] = (18, 12, 8)  # Deep navy BGR background for privacy-preserving skeleton mode
+        for gx in range(80, w, 80):
+            cv2.line(canvas, (gx, 0), (gx, h), (32, 24, 18), 1)
+        for gy in range(80, h, 80):
+            cv2.line(canvas, (0, gy), (w, gy), (32, 24, 18), 1)
+    else:
+        canvas = frame.copy()
+
+    if safe_zones:
+        for idx, z in enumerate(safe_zones):
+            if len(z) != 4:
+                continue
+            zx1, zy1, zx2, zy2 = int(z[0] * w), int(z[1] * h), int(z[2] * w), int(z[3] * h)
+            cv2.rectangle(canvas, (zx1, zy1), (zx2, zy2), (210, 180, 40), 2)
+            cv2.putText(
+                canvas,
+                f"SAFE ZONE #{idx + 1}",
+                (zx1 + 6, max(20, zy1 + 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (230, 210, 80),
+                1,
+                cv2.LINE_AA,
+            )
+
     color_map = {
         "normal": (46, 204, 113),
         "suspect": (0, 180, 255),
         "alarm": (48, 48, 255),
     }
+
+    draw_list = people if people else [(obs, event, metrics)]
+    for p_obs, p_ev, p_m in draw_list:
+        p_state = p_ev["state"]
+        p_lie = float(p_m.get("lying_elapsed_s", 0.0) or 0.0)
+        if p_state == "normal" and p_lie > 0.2:
+            p_color = (245, 190, 56)
+        else:
+            p_color = color_map.get(p_state, (200, 200, 200))
+
+        if p_obs.bbox is not None:
+            x1, y1, x2, y2 = [int(round(v)) for v in p_obs.bbox]
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), p_color, 2)
+            if p_obs.track_id is not None:
+                tag = f"ID:{p_obs.track_id} {p_state.upper()}"
+                if p_m.get("in_safe_zone"):
+                    tag += " [SAFE]"
+                cv2.putText(
+                    canvas,
+                    tag,
+                    (x1, max(18, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    p_color,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        if p_obs.keypoints is not None:
+            kps = p_obs.keypoints
+            for a, b in COCO_SKELETON:
+                if a < len(kps) and b < len(kps):
+                    xa, ya, ca = kps[a]
+                    xb, yb, cb = kps[b]
+                    if ca >= 0.3 and cb >= 0.3:
+                        cv2.line(
+                            canvas,
+                            (int(round(xa)), int(round(ya))),
+                            (int(round(xb)), int(round(yb))),
+                            (255, 210, 60),
+                            2,
+                        )
+            for kp in kps:
+                kx, ky, kc = kp
+                if kc >= 0.3:
+                    cv2.circle(canvas, (int(round(kx)), int(round(ky))), 4, p_color, -1)
+
+    state = event["state"]
+    lying_elapsed = float(metrics.get("lying_elapsed_s", 0.0) or 0.0)
+    suspect_sec = float(metrics.get("suspect_sec", 3.0) or 3.0)
     if state == "normal" and lying_elapsed > 0.2:
-        color = (245, 190, 56)  # BGR sky/cyan-amber tint for pre-suspect lying countdown
+        color = (245, 190, 56)
         display_state = f"LYING {lying_elapsed:.1f}/{suspect_sec:.0f}s"
     else:
         color = color_map.get(state, (200, 200, 200))
         display_state = state.upper()
 
-    if obs.bbox is not None:
-        x1, y1, x2, y2 = [int(round(v)) for v in obs.bbox]
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
-
-    if obs.keypoints is not None:
-        kps = obs.keypoints
-        for a, b in COCO_SKELETON:
-            if a < len(kps) and b < len(kps):
-                xa, ya, ca = kps[a]
-                xb, yb, cb = kps[b]
-                if ca >= 0.3 and cb >= 0.3:
-                    cv2.line(
-                        canvas,
-                        (int(round(xa)), int(round(ya))),
-                        (int(round(xb)), int(round(yb))),
-                        (255, 210, 60),
-                        2,
-                    )
-        for kp in kps:
-            x, y, c = kp
-            if c >= 0.3:
-                cv2.circle(canvas, (int(round(x)), int(round(y))), 4, color, -1)
-
-    cv2.rectangle(canvas, (8, 8), (560, 96), (14, 18, 26), -1)
-    cv2.rectangle(canvas, (8, 8), (560, 96), color, 2)
-    line1 = f"CAM-1 | {display_state} ({event['reason']}) | FPS: {fps:.1f} | {infer_ms:.1f}ms"
+    cv2.rectangle(canvas, (8, 8), (610, 96), (14, 18, 26), -1)
+    cv2.rectangle(canvas, (8, 8), (610, 96), color, 2)
+    priv_tag = " | PRIVACY" if privacy_mode else ""
+    line1 = f"CAM-1 | {display_state} ({event['reason']}) | FPS: {fps:.1f} | {infer_ms:.1f}ms{priv_tag}"
     line2 = (
         f"w/h: {metrics.get('wh_ratio') or '-'} | "
         f"angle: {metrics.get('torso_angle_deg') if metrics.get('torso_angle_deg') is not None else '-'} deg | "
@@ -746,19 +1170,23 @@ def annotate_frame(
         f"kps: {metrics.get('visible_kps', 0)}/17 | "
         f"lie: {metrics.get('lying_elapsed_s', 0.0):.1f}s"
     )
-    cv2.putText(canvas, line1, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.56, color, 2, cv2.LINE_AA)
-    cv2.putText(canvas, line2, (16, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 236, 245), 1, cv2.LINE_AA)
+    cv2.putText(canvas, line1, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.54, color, 2, cv2.LINE_AA)
+    cv2.putText(canvas, line2, (16, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (230, 236, 245), 1, cv2.LINE_AA)
     return canvas
 
 
 class CameraSource:
-    """Runs frame grabber + YOLOv8n-pose + CameraFallDetector in a worker thread."""
+    """Runs frame grabber + YOLOv8n-pose + MultiPersonFallManager in a worker thread."""
 
     def __init__(
         self,
         source: str | int = DEFAULT_USB_CAMERA_INDEX,
         weights: str = "models/yolov8n-pose.pt",
         device: str | None = None,
+        conf: float = 0.35,
+        imgsz: int = 640,
+        use_half: bool = True,
+        use_tracker: bool = True,
         clock: MonotonicClock | None = None,
         config: CameraFallConfig | None = None,
         on_event: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
@@ -772,9 +1200,14 @@ class CameraSource:
         self.pose = YoloPoseRunner(
             weights=weights,
             device=device,
+            conf=conf,
+            imgsz=imgsz,
             min_box_area_ratio=cfg.min_box_area_ratio,
+            use_half=use_half,
+            use_tracker=use_tracker,
         )
-        self.detector = CameraFallDetector(config=cfg, device_id="cam-1")
+        self.manager = MultiPersonFallManager(config=cfg, device_id="cam-1")
+        self.detector = self.manager.primary_detector
         self.on_event = on_event
         self.recorder = recorder
         self.show_cv = show_cv
@@ -787,6 +1220,9 @@ class CameraSource:
         self._latest_jpeg: bytes | None = None
         self._latest_event: dict[str, Any] | None = None
         self._latest_metrics: dict[str, Any] = {}
+        self._last_viewer_mono: float = 0.0
+        self._last_encode_mono: float = -1e9
+        self._telemetry_series: collections.deque[dict[str, Any]] = collections.deque(maxlen=120)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -795,6 +1231,29 @@ class CameraSource:
         self.grabber.start()
         self._thread = threading.Thread(target=self._run_loop, name="camera-pose", daemon=True)
         self._thread.start()
+
+    def notify_viewer_active(self) -> None:
+        with self._lock:
+            self._last_viewer_mono = time.monotonic()
+
+    def _should_encode_jpeg(self, state_changed: bool, state: str, now_mono: float) -> bool:
+        with self._lock:
+            viewer_recent = (now_mono - self._last_viewer_mono) <= 3.0
+            since_encode = now_mono - self._last_encode_mono
+            has_any_jpeg = self._latest_jpeg is not None
+        if not has_any_jpeg or viewer_recent or state_changed or state in ("suspect", "alarm"):
+            return True
+        return since_encode >= 0.5
+
+    def _encode_jpeg_scaled(self, annotated: np.ndarray) -> bytes | None:
+        max_w = int(self.manager.cfg.mjpeg_max_width or 0)
+        img = annotated
+        if max_w > 0 and img.shape[1] > max_w:
+            scale = max_w / float(img.shape[1])
+            new_h = max(1, int(round(img.shape[0] * scale)))
+            img = cv2.resize(img, (max_w, new_h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        return buf.tobytes() if ok else None
 
     def _run_loop(self) -> None:
         last_processed_id = -1
@@ -805,22 +1264,24 @@ class CameraSource:
 
         while not self._stop_event.is_set():
             try:
-                frame, t_ms, frame_id = self.grabber.get_latest()
+                frame, t_ms, frame_id = self.grabber.get_latest(last_seq=last_processed_id)
                 if frame is None or frame_id == last_processed_id:
                     if not self.grabber.is_live and last_processed_id > 0:
                         break
-                    time.sleep(0.005)
+                    self._stop_event.wait(0.005)
                     continue
                 last_processed_id = frame_id
 
                 if self.recorder is not None and self.recorder.is_recording():
                     self.recorder.write_frame(frame)
 
+                observations, infer_ms = self.pose.infer_all(frame)
                 with self._detector_lock:
-                    lock_target = self.detector.is_tracking_fall()
-                obs, infer_ms = self.pose.infer(frame, lock_target=lock_target)
-                with self._detector_lock:
-                    event, metrics = self.detector.update(obs, t_ms=t_ms, frame_id=frame_id)
+                    event, metrics, people = self.manager.update_observations(
+                        observations, t_ms=t_ms, frame_id=frame_id
+                    )
+                    privacy_mode = bool(self.manager.cfg.privacy_mode)
+                    safe_zones = list(self.manager.cfg.safe_zones)
 
                 now_perf = time.perf_counter()
                 dt = max(1e-4, now_perf - prev_tick)
@@ -833,39 +1294,82 @@ class CameraSource:
                     "fps": round(fps_ema, 1),
                     "infer_ms": round(infer_ms, 1),
                     "device": str(self.pose.device),
+                    "camera_connected": self.grabber.connected,
+                    "privacy_mode": privacy_mode,
+                    "safe_zones": safe_zones,
+                    "tracker_enabled": self.pose.use_tracker,
                 }
 
-                annotated = annotate_frame(frame, obs, event, full_metrics, fps_ema, infer_ms)
-                ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                jpeg_bytes = buf.tobytes() if ok else None
+                state_changed = event["state"] != last_state
+                now_mono = time.monotonic()
+                need_jpeg = self._should_encode_jpeg(state_changed, event["state"], now_mono)
+                annotated = None
+                jpeg_bytes = None
+                if need_jpeg or self.show_cv:
+                    primary_obs = (
+                        people[0][0]
+                        if people
+                        else PoseObservation(bbox=None, frame_w=frame.shape[1], frame_h=frame.shape[0])
+                    )
+                    if people:
+                        # Prefer the observation matching the selected track_id if any
+                        sel_tid = metrics.get("track_id")
+                        for p_obs, _pev, _pm in people:
+                            if p_obs.track_id == sel_tid:
+                                primary_obs = p_obs
+                                break
+                    annotated = annotate_frame(
+                        frame,
+                        primary_obs,
+                        event,
+                        full_metrics,
+                        fps_ema,
+                        infer_ms,
+                        people=people,
+                        safe_zones=safe_zones,
+                        privacy_mode=privacy_mode,
+                    )
+                    if need_jpeg:
+                        jpeg_bytes = self._encode_jpeg_scaled(annotated)
 
                 with self._lock:
                     if jpeg_bytes is not None:
                         self._latest_jpeg = jpeg_bytes
+                        self._last_encode_mono = now_mono
                     self._latest_event = event
                     self._latest_metrics = full_metrics
+                    self._telemetry_series.append(
+                        {
+                            "t_ms": event["t_ms"],
+                            "wh_ratio": metrics.get("wh_ratio"),
+                            "torso_angle_deg": metrics.get("torso_angle_deg"),
+                            "hip_vy": metrics.get("hip_vy"),
+                            "lying_elapsed_s": metrics.get("lying_elapsed_s"),
+                            "state": event["state"],
+                        }
+                    )
 
                 now_s = t_ms / 1000.0
-                state_changed = event["state"] != last_state
                 if state_changed or (now_s - last_emit_s) >= self.heartbeat_s:
                     last_state = event["state"]
                     last_emit_s = now_s
                     if self.on_event is not None:
                         self.on_event(event, full_metrics)
 
-                if self.show_cv:
+                if self.show_cv and annotated is not None:
                     cv2.imshow("Fall Detection v2 - cam-1", annotated)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         self._stop_event.set()
                         break
             except Exception as exc:
                 print(f"[CAM] loop error: {exc}")
-                time.sleep(0.1)
+                self._stop_event.wait(0.1)
 
         if self.show_cv:
             cv2.destroyAllWindows()
 
     def get_latest_jpeg(self) -> bytes | None:
+        self.notify_viewer_active()
         with self._lock:
             return self._latest_jpeg
 
@@ -874,9 +1378,14 @@ class CameraSource:
             ev = dict(self._latest_event) if self._latest_event else None
             return ev, dict(self._latest_metrics)
 
+    def get_telemetry_series(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._telemetry_series)[-limit:]
+
     def reset(self) -> None:
         with self._detector_lock:
-            self.detector.reset()
+            self.manager.reset()
+        self.pose.reset_tracker()
 
     def set_profile(
         self,
@@ -885,11 +1394,71 @@ class CameraSource:
         alarm_sec: float | None = None,
     ) -> dict[str, Any]:
         with self._detector_lock:
-            return self.detector.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
+            return self.manager.set_profile(profile, suspect_sec=suspect_sec, alarm_sec=alarm_sec)
 
     def get_profile(self) -> dict[str, Any]:
         with self._detector_lock:
-            return self.detector.get_profile()
+            return self.manager.get_profile()
+
+    def set_privacy_mode(self, enabled: bool) -> bool:
+        with self._detector_lock:
+            self.manager.cfg.privacy_mode = bool(enabled)
+            return self.manager.cfg.privacy_mode
+
+    def get_privacy_mode(self) -> bool:
+        with self._detector_lock:
+            return bool(self.manager.cfg.privacy_mode)
+
+    def set_safe_zones(self, zones: Any) -> list[list[float]]:
+        normalized = normalize_safe_zones(zones)
+        with self._detector_lock:
+            self.manager.cfg.safe_zones = normalized
+            return list(self.manager.cfg.safe_zones)
+
+    def get_safe_zones(self) -> list[list[float]]:
+        with self._detector_lock:
+            return list(self.manager.cfg.safe_zones)
+
+    def update_thresholds(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Hot-update numeric camera detector thresholds."""
+        float_fields = (
+            "wh_fall_thresh",
+            "wh_stand_thresh",
+            "torso_lying_min_deg",
+            "torso_high_angle_deg",
+            "torso_high_angle_wh",
+            "torso_stand_max_deg",
+            "hip_vy_fall_thresh",
+            "jitter_tolerance_s",
+            "recover_sec",
+            "intermediate_recover_sec",
+        )
+        with self._detector_lock:
+            for key in float_fields:
+                if key in params and params[key] is not None:
+                    setattr(self.manager.cfg, key, float(params[key]))
+            if "privacy_mode" in params and params["privacy_mode"] is not None:
+                self.manager.cfg.privacy_mode = bool(params["privacy_mode"])
+            if "safe_zones" in params:
+                self.manager.cfg.safe_zones = normalize_safe_zones(params["safe_zones"])
+            return self.get_config_snapshot()
+
+    def get_config_snapshot(self) -> dict[str, Any]:
+        with self._detector_lock:
+            c = self.manager.cfg
+            return {
+                "profile": c.profile,
+                "suspect_sec": c.suspect_sec,
+                "alarm_sec": c.alarm_sec,
+                "wh_fall_thresh": c.wh_fall_thresh,
+                "wh_stand_thresh": c.wh_stand_thresh,
+                "torso_lying_min_deg": c.torso_lying_min_deg,
+                "hip_vy_fall_thresh": c.hip_vy_fall_thresh,
+                "jitter_tolerance_s": c.jitter_tolerance_s,
+                "recover_sec": c.recover_sec,
+                "privacy_mode": c.privacy_mode,
+                "safe_zones": list(c.safe_zones),
+            }
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -902,7 +1471,7 @@ class CameraSource:
 def _main() -> None:
     parser = argparse.ArgumentParser(description="YOLOv8n-pose camera source for Fall Detection v2")
     parser.add_argument("--list-cameras", action="store_true", help="List available camera indices")
-    parser.add_argument("--source", default=str(DEFAULT_USB_CAMERA_INDEX), help="USB index, rtsp://, http://, or video file")
+    parser.add_argument("--source", default=str(DEFAULT_USB_CAMERA_INDEX), help="USB index, rtsp://, http://, or video path")
     parser.add_argument("--weights", default="models/yolov8n-pose.pt")
     parser.add_argument("--device", default=None, help="cuda:0 or cpu")
     parser.add_argument("--show-cv", action="store_true", help="Show local OpenCV preview window")

@@ -1,10 +1,10 @@
-"""Synchronized video + radar UDP session recorder for Section 10 ablation dataset."""
+"""Synchronized video + radar UDP session recorder (async writer & frame timestamps)."""
 
 from __future__ import annotations
 
 import csv
 import json
-import os
+import queue
 import threading
 import time
 from datetime import datetime
@@ -34,8 +34,14 @@ MANIFEST_FIELDS: tuple[str, ...] = (
 )
 
 
+def frame_timestamps_path_for(video_path: str | Path) -> Path:
+    """Return sibling JSONL path storing exact per-frame timestamps for a recorded video."""
+    vp = Path(video_path)
+    return vp.with_name(f"{vp.stem}_frames.jsonl")
+
+
 class SessionRecorder:
-    """Records synchronized raw camera video (.mp4) and radar UDP frames (.jsonl)."""
+    """Records synchronized raw camera video (.mp4), frame timestamps, and radar UDP frames."""
 
     def __init__(self, base_dir: str = "datasets/recorded") -> None:
         self.base_dir = Path(base_dir)
@@ -46,13 +52,19 @@ class SessionRecorder:
         self._label = "normal"
         self._scenario = "walk"
         self._video_path: Path | None = None
+        self._frames_ts_path: Path | None = None
         self._radar_path: Path | None = None
         self._writer: cv2.VideoWriter | None = None
+        self._frames_fh = None
         self._radar_fh = None
         self._start_mono_s = 0.0
         self._frame_count = 0
+        self._dropped_frames = 0
         self._radar_count = 0
         self._fps = 15.0
+        self._marked_fall_start_s: float | None = None
+        self._frame_queue: queue.Queue[tuple[np.ndarray, int] | None] | None = None
+        self._writer_thread: threading.Thread | None = None
 
     def is_recording(self) -> bool:
         with self._lock:
@@ -81,28 +93,73 @@ class SessionRecorder:
             self._scenario = scenario_clean
             self._label = resolved_label
             self._video_path = self.base_dir / f"{self._clip_id}.mp4"
+            self._frames_ts_path = frame_timestamps_path_for(self._video_path)
             self._radar_path = self.base_dir / f"{self._clip_id}_radar.jsonl"
             self._writer = None
+            self._frames_fh = self._frames_ts_path.open("w", encoding="utf-8")
             self._radar_fh = self._radar_path.open("w", encoding="utf-8")
             self._start_mono_s = time.monotonic()
             self._frame_count = 0
+            self._dropped_frames = 0
             self._radar_count = 0
             self._fps = max(5.0, min(30.0, float(fps)))
+            self._marked_fall_start_s = None
+            self._frame_queue = queue.Queue(maxsize=120)
             self._active = True
+            self._writer_thread = threading.Thread(
+                target=self._video_writer_loop,
+                args=(self._frame_queue, self._video_path, self._fps),
+                name="session-recorder",
+                daemon=True,
+            )
+            self._writer_thread.start()
             return self._status_locked()
 
-    def write_frame(self, frame: np.ndarray) -> None:
-        """Append one BGR frame to the active video file."""
+    def _video_writer_loop(
+        self,
+        fq: queue.Queue[tuple[np.ndarray, int] | None],
+        video_path: Path,
+        fps: float,
+    ) -> None:
+        writer: cv2.VideoWriter | None = None
+        try:
+            while True:
+                item = fq.get()
+                if item is None:
+                    break
+                frame, rel_ms = item
+                if writer is None:
+                    h, w = frame.shape[:2]
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    writer = cv2.VideoWriter(str(video_path), fourcc, fps, (w, h))
+                if writer is not None and writer.isOpened():
+                    writer.write(frame)
+                    with self._lock:
+                        self._frame_count += 1
+                        fid = self._frame_count
+                        if self._frames_fh is not None:
+                            self._frames_fh.write(
+                                json.dumps({"frame_id": fid, "t_ms": rel_ms}) + "\n"
+                            )
+        finally:
+            if writer is not None:
+                writer.release()
+
+    def write_frame(self, frame: np.ndarray, t_ms: int | None = None) -> None:
+        """Enqueue one BGR frame for non-blocking MP4 write + exact timestamp logging."""
         with self._lock:
-            if not self._active or self._video_path is None:
+            if not self._active or self._frame_queue is None:
                 return
-            if self._writer is None:
-                h, w = frame.shape[:2]
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                self._writer = cv2.VideoWriter(str(self._video_path), fourcc, self._fps, (w, h))
-            if self._writer is not None and self._writer.isOpened():
-                self._writer.write(frame)
-                self._frame_count += 1
+            rel_ms = (
+                max(0, int(round((time.monotonic() - self._start_mono_s) * 1000.0)))
+                if t_ms is None
+                else max(0, int(t_ms))
+            )
+            fq = self._frame_queue
+            try:
+                fq.put_nowait((frame, rel_ms))
+            except queue.Full:
+                self._dropped_frames += 1
 
     def write_radar(self, raw_payload: str, sample_dict: dict[str, Any] | None = None) -> None:
         """Append one radar sample aligned to recording-relative t_ms."""
@@ -117,23 +174,90 @@ class SessionRecorder:
             self._radar_fh.flush()
             self._radar_count += 1
 
-    def stop(self, fall_start_s: float = 0.0) -> dict[str, Any]:
-        """Finalize video and radar log files and append entry to manifest.csv."""
+    def mark_fall(self, fall_start_s: float | None = None) -> dict[str, Any]:
+        """Mark the true fall-onset timestamp during an active recording."""
         with self._lock:
             if not self._active:
-                return {"active": False, "saved": None, "clip_count": self._count_manifest_rows()}
+                return {"marked": False, "fall_start_s": None, "recording": self._status_locked()}
+            if fall_start_s is None:
+                marked = round(max(0.0, time.monotonic() - self._start_mono_s), 2)
+            else:
+                marked = round(max(0.0, float(fall_start_s)), 2)
+            self._marked_fall_start_s = marked
+            return {"marked": True, "fall_start_s": marked, "recording": self._status_locked()}
 
+    def stop(
+        self,
+        fall_start_s: float | None = None,
+        *,
+        discard: bool = False,
+    ) -> dict[str, Any]:
+        """Finalize (or discard) video and radar log files and optionally append to manifest.csv."""
+        with self._lock:
+            if not self._active:
+                return {
+                    "active": False,
+                    "discarded": False,
+                    "saved": None,
+                    "clip_count": self._count_manifest_rows(),
+                }
+            self._active = False
+            fq = self._frame_queue
+            wt = self._writer_thread
+            self._frame_queue = None
+            self._writer_thread = None
+
+        if fq is not None:
+            # Ensure sentinel can be pushed even if queue was full
+            while True:
+                try:
+                    fq.put(None, timeout=0.5)
+                    break
+                except queue.Full:
+                    try:
+                        fq.get_nowait()
+                    except queue.Empty:
+                        pass
+        if wt is not None:
+            wt.join(timeout=10.0)
+
+        with self._lock:
             duration_s = round(max(0.0, time.monotonic() - self._start_mono_s), 2)
-            if self._writer is not None:
-                self._writer.release()
-                self._writer = None
+            if self._frames_fh is not None:
+                self._frames_fh.close()
+                self._frames_fh = None
             if self._radar_fh is not None:
                 self._radar_fh.close()
                 self._radar_fh = None
 
-            self._active = False
-            video_rel = str(self._video_path).replace("\\", "/") if self._video_path else ""
-            radar_rel = str(self._radar_path).replace("\\", "/") if self._radar_path else ""
+            video_path = self._video_path
+            frames_ts_path = self._frames_ts_path
+            radar_path = self._radar_path
+
+            if discard:
+                for p in (video_path, frames_ts_path, radar_path):
+                    if p is not None and p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                self._marked_fall_start_s = None
+                return {
+                    "active": False,
+                    "discarded": True,
+                    "saved": None,
+                    "clip_count": self._count_manifest_rows(),
+                }
+
+            effective_fall_start = (
+                self._marked_fall_start_s
+                if (fall_start_s is None and self._marked_fall_start_s is not None)
+                else (fall_start_s if fall_start_s is not None else 0.0)
+            )
+            self._marked_fall_start_s = None
+
+            video_rel = str(video_path).replace("\\", "/") if video_path else ""
+            radar_rel = str(radar_path).replace("\\", "/") if radar_path else ""
 
             row = {
                 "clip_id": self._clip_id,
@@ -141,15 +265,17 @@ class SessionRecorder:
                 "scenario": self._scenario,
                 "video_path": video_rel,
                 "radar_log_path": radar_rel,
-                "fall_start_s": round(float(fall_start_s), 2),
+                "fall_start_s": round(float(effective_fall_start), 2),
                 "duration_s": duration_s,
                 "frames": self._frame_count,
             }
             self._append_manifest_locked(row)
             return {
                 "active": False,
+                "discarded": False,
                 "saved": row,
                 "radar_frames": self._radar_count,
+                "dropped_frames": self._dropped_frames,
                 "clip_count": self._count_manifest_rows(),
             }
 
@@ -166,7 +292,7 @@ class SessionRecorder:
             return 0
         try:
             with self.manifest_path.open("r", encoding="utf-8") as fh:
-                return max(0, sum(1 for _ in fh) - 1)
+                return max(0, sum(1 for line in fh if line.strip()) - 1)
         except OSError:
             return 0
 
@@ -179,7 +305,9 @@ class SessionRecorder:
             "label": self._label if self._active else None,
             "elapsed_s": elapsed,
             "frames": self._frame_count if self._active else 0,
+            "dropped_frames": self._dropped_frames if self._active else 0,
             "radar_frames": self._radar_count if self._active else 0,
+            "fall_start_s": self._marked_fall_start_s if self._active else None,
             "clip_count": self._count_manifest_rows(),
             "manifest_path": str(self.manifest_path).replace("\\", "/"),
         }
